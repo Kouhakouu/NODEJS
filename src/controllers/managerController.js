@@ -1515,11 +1515,23 @@ const sendLessonResultsEmails = async (req, res) => {
             .filter(p => presentIds.has(p.studentId) && p.totalScore !== null)
             .map(p => Number(p.totalScore))
             .filter(Number.isFinite);
+        // HS chua nop bai (0 y dung) khong tinh vao "lam dung it nhat":
+        // chi lay so nho nhat lon hon 0. Neu ca lop deu 0 y thi moi lay 0.
+        const positiveScores = classScores.filter(v => v > 0);
         const classMaxScore = classScores.length ? Math.max(...classScores) : "-";
-        const classMinScore = classScores.length ? Math.min(...classScores) : "-";
+        const classMinScore = positiveScores.length
+            ? Math.min(...positiveScores)
+            : (classScores.length ? Math.min(...classScores) : "-");
 
         const totalTaskLength = lesson.totalTaskLength ?? 0;
         const withYPrefix = (text) => (text === "-" ? text : `ý ${text}`);
+
+        // HS khong co ban ghi cham bai van phai ra so 0, khong de "N/A"
+        const toNum = (v) => {
+            const n = Number(v);
+            return Number.isFinite(n) ? n : 0;
+        };
+        const NOT_SUBMITTED_COMMENT = "Con chưa nộp bài tập về nhà";
 
         const subject = "[CMATH EDUCATION] ĐÁNH GIÁ KẾT QUẢ HỌC TẬP";
 
@@ -1548,6 +1560,11 @@ const sendLessonResultsEmails = async (req, res) => {
 
             const perf = perfByStudentId.get(s.id) || null;
 
+            // Chua nhap diem hoac 0 y => coi nhu chua nop BTVN
+            const doneTaskNum = toNum(perf?.doneTask);
+            const correctTaskNum = toNum(perf?.totalScore);
+            const notSubmitted = doneTaskNum === 0 && correctTaskNum === 0;
+
             // File PDF bài đã chấm (trợ giảng upload lên Cloudinary): nodemailer tự tải từ link khi gửi
             const gradedFileUrl = gradedFileUrlByStudentId.get(s.id);
             const attachments = gradedFileUrl
@@ -1571,12 +1588,12 @@ const sendLessonResultsEmails = async (req, res) => {
                     day: formatDateVN(lesson.lessonDate),
                     class: safeStr(cls.className, `Lớp ${classId}`),
                     content: safeStr(lesson.lessonContent, "Chưa cập nhật"),
-                    comment: safeStr(perf?.comment, "-"),
+                    comment: safeStr(perf?.comment, notSubmitted ? NOT_SUBMITTED_COMMENT : "-"),
 
                     previousContent: safeStr(previousLessonContent, "-"),
                     totalTaskLength: safeStr(totalTaskLength, "0"),
-                    doneTask: perf ? `${perf.doneTask}/${totalTaskLength}` : "N/A",
-                    totalScore: perf ? `${perf.totalScore}/${perf.doneTask} ý` : "N/A",
+                    doneTask: `${doneTaskNum}/${totalTaskLength}`,
+                    totalScore: `${correctTaskNum}/${doneTaskNum} ý`,
                     inCorrectTasks: withYPrefix(jsonToText(perf?.incorrectTasks)),
                     missingTasks: withYPrefix(jsonToText(perf?.missingTasks)),
                     presentation: safeStr(perf?.presentation, "-"),
