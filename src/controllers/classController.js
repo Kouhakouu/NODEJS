@@ -1,5 +1,6 @@
 // controllers/classController.js
 import db from '../models';
+import { getManagerGradeLevels, gradeLevelWhere } from '../utils/managerGrades';
 
 const formatTime = time => {
     if (!time) return null;
@@ -14,11 +15,9 @@ export const getClassInfo = async (req, res) => {
     try {
         let where = {};
         if (req.user?.role === 'MANAGER') {
-            const manager = await db.Manager.findByPk(req.user.userId, {
-                attributes: ['gradeLevel']
-            });
-            if (!manager) return res.status(404).json({ message: 'Manager not found' });
-            where.gradeLevel = manager.gradeLevel;
+            // Quản lý chỉ thấy lớp thuộc các khối mình phụ trách
+            const gradeLevels = await getManagerGradeLevels(req.user.userId);
+            where.gradeLevel = gradeLevelWhere(gradeLevels);
         }
 
         const classes = await db.Class.findAll({
@@ -61,6 +60,7 @@ export const getClassInfo = async (req, res) => {
         return res.json(out);
     } catch (e) {
         console.error(e);
+        if (e.statusCode) return res.status(e.statusCode).json({ message: e.message });
         return res.status(500).json({ error: 'Internal server error' });
     }
 };

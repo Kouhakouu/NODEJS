@@ -1,24 +1,24 @@
 const bcrypt = require('bcrypt');
 const db = require('../models');
 const { safeStr, formatDateVN, toVNYmd, jsonToText } = require("../utils/emailHelpers");
+const {
+    parseGradeLevels,
+    formatGradeLevels,
+    gradeLevelWhere,
+    getManagerGradeLevels,
+    setManagerGradeLevels
+} = require('../utils/managerGrades');
 // Lazy-load để cold start không phải nạp nodemailer/handlebars khi request không gửi mail
 const sendLessonResultEmailsBatch = (...args) => require("../services/emailService").sendLessonResultEmailsBatch(...args);
 const sendQuizSubmissionEmail = (...args) => require("../services/emailService").sendQuizSubmissionEmail(...args);
 const sendQuizResultEmail = (...args) => require("../services/emailService").sendQuizResultEmail(...args);
 
 const getManagedClass = async (managerId, classId, options = {}) => {
-    const manager = await db.Manager.findByPk(managerId, {
-        attributes: ['gradeLevel'],
-        transaction: options.transaction
-    });
-    if (!manager) {
-        const error = new Error('Manager not found');
-        error.statusCode = 404;
-        throw error;
-    }
+    // 1 quản lý có thể phụ trách nhiều khối nên lọc lớp theo cả danh sách khối
+    const gradeLevels = await getManagerGradeLevels(managerId, { transaction: options.transaction });
 
     const classroom = await db.Class.findOne({
-        where: { id: classId, gradeLevel: manager.gradeLevel },
+        where: { id: classId, gradeLevel: gradeLevelWhere(gradeLevels) },
         attributes: ['id', 'className', 'gradeLevel'],
         transaction: options.transaction
     });
@@ -28,7 +28,7 @@ const getManagedClass = async (managerId, classId, options = {}) => {
         throw error;
     }
 
-    return { manager, classroom };
+    return { gradeLevels, classroom };
 };
 
 const sendControllerError = (res, error, fallbackMessage) => {
@@ -41,20 +41,25 @@ const getManagerInfo = async (req, res) => {
     try {
         const managers = await db.Manager.findAll({
             attributes: ['userId', 'fullName', 'phoneNumber', 'gradeLevel'],
-            include: [{
-                model: db.User,
-                as: 'user',
-                attributes: ['email']
-            }]
+            include: [
+                { model: db.User, as: 'user', attributes: ['email'] },
+                { model: db.Manager_Grade, as: 'grades', attributes: ['gradeLevel'] }
+            ]
         });
 
-        const result = managers.map(m => ({
-            userId: m.userId,
-            fullName: m.fullName,
-            phoneNumber: m.phoneNumber,
-            gradeLevel: m.gradeLevel,
-            email: m.user?.email || null
-        }));
+        const result = managers.map(m => {
+            const fromTable = parseGradeLevels((m.grades || []).map(g => g.gradeLevel));
+            // Quản lý cũ chưa backfill sang Manager_Grades thì đọc tạm cột cũ
+            const gradeLevels = fromTable.length ? fromTable : parseGradeLevels(m.gradeLevel);
+            return {
+                userId: m.userId,
+                fullName: m.fullName,
+                phoneNumber: m.phoneNumber,
+                gradeLevels,                                 // mảng các khối phụ trách
+                gradeLevel: formatGradeLevels(gradeLevels),  // chuỗi "6,7,8,9" cho giao diện
+                email: m.user?.email || null
+            };
+        });
 
         return res.status(200).json(result);
     } catch (error) {
@@ -66,61 +71,92 @@ const getManagerInfo = async (req, res) => {
 // Tạo mới Manager (User + Manager profile)
 const createManager = async (req, res) => {
     try {
-        const { fullName, email, phoneNumber, password, gradeLevel } = req.body;
-        if (!fullName || !email || !password || !gradeLevel) {
+        const { fullName, email, phoneNumber, password, gradeLevel, gradeLevels } = req.body;
+        // Nhận cả chuỗi "6,7,8,9" lẫn mảng ["6","7"]
+        const levels = parseGradeLevels(gradeLevels ?? gradeLevel);
+        if (!fullName || !email || !password || levels.length === 0) {
             return res.status(400).json({ message: 'Vui lòng nhập đầy đủ thông tin.' });
         }
 
         const hashed = await bcrypt.hash(password, 10);
-        const user = await db.User.create({
-            email,
-            password: hashed,
-            roleId: 3 // roleId của Manager
-        });
 
-        const manager = await db.Manager.create({
-            userId: user.userId,
-            fullName,
-            phoneNumber,
-            gradeLevel
-        });
+        const t = await db.sequelize.transaction();
+        let manager;
+        try {
+            const user = await db.User.create({
+                email,
+                password: hashed,
+                roleId: 3 // roleId của Manager
+            }, { transaction: t });
 
-        return res.status(201).json({
-            message: 'Tạo quản lý thành công!',
-            manager: {
-                userId: manager.userId,
-                fullName: manager.fullName,
-                phoneNumber: manager.phoneNumber,
-                gradeLevel: manager.gradeLevel,
-                email: user.email
-            }
-        });
+            manager = await db.Manager.create({
+                userId: user.userId,
+                fullName,
+                phoneNumber,
+                gradeLevel: formatGradeLevels(levels)
+            }, { transaction: t });
+
+            await setManagerGradeLevels(manager.userId, levels, { transaction: t });
+            await t.commit();
+
+            return res.status(201).json({
+                message: 'Tạo quản lý thành công!',
+                manager: {
+                    userId: manager.userId,
+                    fullName: manager.fullName,
+                    phoneNumber: manager.phoneNumber,
+                    gradeLevels: levels,
+                    gradeLevel: formatGradeLevels(levels),
+                    email: user.email
+                }
+            });
+        } catch (error) {
+            await t.rollback();
+            throw error;
+        }
     } catch (error) {
         console.error('createManager error:', error);
         return res.status(500).json({ error: error.message || 'Internal server error' });
     }
 };
 
-// Cập nhật Manager và User kèm gradeLevel
+// Cập nhật Manager và User kèm danh sách khối phụ trách
 const updateManager = async (req, res) => {
+    const t = await db.sequelize.transaction();
     try {
         const managerId = parseInt(req.params.id, 10);
-        const { fullName, email, phoneNumber, password, gradeLevel } = req.body;
+        const { fullName, email, phoneNumber, password, gradeLevel, gradeLevels } = req.body;
+        const rawLevels = gradeLevels ?? gradeLevel;
 
-        const manager = await db.Manager.findByPk(managerId);
-        if (!manager) return res.status(404).json({ message: 'Manager not found.' });
+        const manager = await db.Manager.findByPk(managerId, { transaction: t });
+        if (!manager) {
+            await t.rollback();
+            return res.status(404).json({ message: 'Manager not found.' });
+        }
 
-        const user = await db.User.findByPk(managerId);
-        if (!user) return res.status(404).json({ message: 'User not found.' });
+        const user = await db.User.findByPk(managerId, { transaction: t });
+        if (!user) {
+            await t.rollback();
+            return res.status(404).json({ message: 'User not found.' });
+        }
 
         if (email) user.email = email;
         if (password) user.password = await bcrypt.hash(password, 10);
-        await user.save();
+        await user.save({ transaction: t });
 
         if (fullName) manager.fullName = fullName;
         if (phoneNumber) manager.phoneNumber = phoneNumber;
-        if (gradeLevel) manager.gradeLevel = gradeLevel;
-        await manager.save();
+        await manager.save({ transaction: t });
+
+        // Chỉ ghi đè khối khi client có gửi lên (tránh xoá nhầm khi update thiếu trường)
+        let levels;
+        if (rawLevels !== undefined && rawLevels !== null && String(rawLevels).trim() !== '') {
+            levels = await setManagerGradeLevels(managerId, rawLevels, { transaction: t });
+        } else {
+            levels = await getManagerGradeLevels(managerId, { transaction: t });
+        }
+
+        await t.commit();
 
         return res.status(200).json({
             message: 'Cập nhật quản lý thành công!',
@@ -128,11 +164,13 @@ const updateManager = async (req, res) => {
                 userId: manager.userId,
                 fullName: manager.fullName,
                 phoneNumber: manager.phoneNumber,
-                gradeLevel: manager.gradeLevel,
+                gradeLevels: levels,
+                gradeLevel: formatGradeLevels(levels),
                 email: user.email
             }
         });
     } catch (error) {
+        await t.rollback();
         console.error('updateManager error:', error);
         return res.status(500).json({ error: error.message || 'Internal server error' });
     }
@@ -155,13 +193,10 @@ const deleteManager = async (req, res) => {
 const getManagerClasses = async (req, res) => {
     try {
         const managerId = req.user.userId;
-        const manager = await db.Manager.findByPk(managerId, {
-            attributes: ['gradeLevel']
-        });
-        if (!manager) return res.status(404).json({ message: 'Manager not found' });
+        const gradeLevels = await getManagerGradeLevels(managerId);
 
         const classes = await db.Class.findAll({
-            where: { gradeLevel: manager.gradeLevel },
+            where: { gradeLevel: gradeLevelWhere(gradeLevels) },
             attributes: [
                 'id',
                 'className',
@@ -205,7 +240,7 @@ const getManagerClasses = async (req, res) => {
         return res.status(200).json(result);
     } catch (error) {
         console.error('getManagerClasses error:', error);
-        return res.status(500).json({ message: 'Error fetching manager classes' });
+        return sendControllerError(res, error, 'Error fetching manager classes');
     }
 };
 
@@ -1515,23 +1550,11 @@ const sendLessonResultsEmails = async (req, res) => {
             .filter(p => presentIds.has(p.studentId) && p.totalScore !== null)
             .map(p => Number(p.totalScore))
             .filter(Number.isFinite);
-        // HS chua nop bai (0 y dung) khong tinh vao "lam dung it nhat":
-        // chi lay so nho nhat lon hon 0. Neu ca lop deu 0 y thi moi lay 0.
-        const positiveScores = classScores.filter(v => v > 0);
         const classMaxScore = classScores.length ? Math.max(...classScores) : "-";
-        const classMinScore = positiveScores.length
-            ? Math.min(...positiveScores)
-            : (classScores.length ? Math.min(...classScores) : "-");
+        const classMinScore = classScores.length ? Math.min(...classScores) : "-";
 
         const totalTaskLength = lesson.totalTaskLength ?? 0;
         const withYPrefix = (text) => (text === "-" ? text : `ý ${text}`);
-
-        // HS khong co ban ghi cham bai van phai ra so 0, khong de "N/A"
-        const toNum = (v) => {
-            const n = Number(v);
-            return Number.isFinite(n) ? n : 0;
-        };
-        const NOT_SUBMITTED_COMMENT = "Con chưa nộp bài tập về nhà";
 
         const subject = "[CMATH EDUCATION] ĐÁNH GIÁ KẾT QUẢ HỌC TẬP";
 
@@ -1560,11 +1583,6 @@ const sendLessonResultsEmails = async (req, res) => {
 
             const perf = perfByStudentId.get(s.id) || null;
 
-            // Chua nhap diem hoac 0 y => coi nhu chua nop BTVN
-            const doneTaskNum = toNum(perf?.doneTask);
-            const correctTaskNum = toNum(perf?.totalScore);
-            const notSubmitted = doneTaskNum === 0 && correctTaskNum === 0;
-
             // File PDF bài đã chấm (trợ giảng upload lên Cloudinary): nodemailer tự tải từ link khi gửi
             const gradedFileUrl = gradedFileUrlByStudentId.get(s.id);
             const attachments = gradedFileUrl
@@ -1588,12 +1606,12 @@ const sendLessonResultsEmails = async (req, res) => {
                     day: formatDateVN(lesson.lessonDate),
                     class: safeStr(cls.className, `Lớp ${classId}`),
                     content: safeStr(lesson.lessonContent, "Chưa cập nhật"),
-                    comment: safeStr(perf?.comment, notSubmitted ? NOT_SUBMITTED_COMMENT : "-"),
+                    comment: safeStr(perf?.comment, "-"),
 
                     previousContent: safeStr(previousLessonContent, "-"),
                     totalTaskLength: safeStr(totalTaskLength, "0"),
-                    doneTask: `${doneTaskNum}/${totalTaskLength}`,
-                    totalScore: `${correctTaskNum}/${doneTaskNum} ý`,
+                    doneTask: perf ? `${perf.doneTask}/${totalTaskLength}` : "N/A",
+                    totalScore: perf ? `${perf.totalScore}/${perf.doneTask} ý` : "N/A",
                     inCorrectTasks: withYPrefix(jsonToText(perf?.incorrectTasks)),
                     missingTasks: withYPrefix(jsonToText(perf?.missingTasks)),
                     presentation: safeStr(perf?.presentation, "-"),
@@ -1783,11 +1801,10 @@ const submitQuizAnswers = async (req, res) => {
 const getManagerDashboardStats = async (req, res) => {
     try {
         const managerId = req.user.userId;
-        const manager = await db.Manager.findByPk(managerId, { attributes: ['gradeLevel'] });
-        if (!manager) return res.status(404).json({ message: 'Manager not found' });
+        const gradeLevels = await getManagerGradeLevels(managerId);
 
         const classes = await db.Class.findAll({
-            where: { gradeLevel: manager.gradeLevel },
+            where: { gradeLevel: gradeLevelWhere(gradeLevels) },
             attributes: ['id', 'className']
         });
 
@@ -1919,7 +1936,7 @@ const getManagerDashboardStats = async (req, res) => {
         });
     } catch (error) {
         console.error('getManagerDashboardStats error:', error);
-        return res.status(500).json({ message: 'Error fetching dashboard stats' });
+        return sendControllerError(res, error, 'Error fetching dashboard stats');
     }
 };
 

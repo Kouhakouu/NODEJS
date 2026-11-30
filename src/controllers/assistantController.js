@@ -7,6 +7,7 @@ const aiService = {
     generateComment: (...args) => require('../services/aiService').generateComment(...args)
 };
 const sendAssistantCodeEmail = (...args) => require('../services/emailService').sendAssistantCodeEmail(...args);
+import { getManagerGradeLevels, gradeLevelWhere } from '../utils/managerGrades';
 import {
     uploadGradedPdf,
     createGradedUploadSignature,
@@ -17,22 +18,13 @@ import {
 
 const isValidEmail = (s) => typeof s === 'string' && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(s);
 
-const getManagerGradeLevel = async (managerId) => {
-    const manager = await db.Manager.findByPk(managerId, { attributes: ['gradeLevel'] });
-    if (!manager) {
-        const error = new Error('Manager not found.');
-        error.statusCode = 404;
-        throw error;
-    }
-    return manager.gradeLevel;
-};
-
+// 1 quản lý có thể phụ trách nhiều khối nên kiểm tra theo danh sách khối
 const ensureManagerCanManageClass = async (req, classId) => {
     if (req.user?.role !== 'MANAGER') return;
 
-    const gradeLevel = await getManagerGradeLevel(req.user.userId);
+    const gradeLevels = await getManagerGradeLevels(req.user.userId);
     const classroom = await db.Class.findOne({
-        where: { id: classId, gradeLevel },
+        where: { id: classId, gradeLevel: gradeLevelWhere(gradeLevels) },
         attributes: ['id']
     });
 

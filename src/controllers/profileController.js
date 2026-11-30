@@ -1,5 +1,6 @@
 const bcrypt = require('bcrypt');
 const db = require('../models');
+const { getManagerGradeLevels, formatGradeLevels } = require('../utils/managerGrades');
 
 const PROFILE_MODEL_BY_ROLE = {
     ADMIN: 'Admin',
@@ -33,7 +34,14 @@ const getProfile = async (req, res) => {
                 parentEmail: row?.parentEmail,
             };
         } else if (role === 'MANAGER') {
-            profile = { fullName: row?.fullName, phoneNumber: row?.phoneNumber, gradeLevel: row?.gradeLevel };
+            // Quản lý có thể phụ trách nhiều khối
+            const gradeLevels = await getManagerGradeLevels(userId);
+            profile = {
+                fullName: row?.fullName,
+                phoneNumber: row?.phoneNumber,
+                gradeLevels,
+                gradeLevel: formatGradeLevels(gradeLevels)
+            };
         } else {
             profile = { fullName: row?.fullName, phoneNumber: row?.phoneNumber };
         }

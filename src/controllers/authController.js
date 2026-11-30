@@ -11,6 +11,7 @@ const {
     Manager,
     Student
 } = require('../models');
+const { parseGradeLevels, formatGradeLevels } = require('../utils/managerGrades');
 require('dotenv').config();
 
 // Mỗi user chỉ thuộc 1 role nên chỉ cần query đúng 1 bảng profile
@@ -18,7 +19,12 @@ const PROFILE_BY_ROLE = {
     ADMIN: { model: Admin, attributes: ['fullName'] },
     ASSISTANT: { model: Assistant, attributes: ['fullName', 'status'] },
     TEACHER: { model: Teacher, attributes: ['fullName'] },
-    MANAGER: { model: Manager, attributes: ['fullName', 'gradeLevel'] },
+    // Quản lý có thể phụ trách nhiều khối -> lấy kèm bảng Manager_Grades
+    MANAGER: {
+        model: Manager,
+        attributes: ['fullName', 'gradeLevel'],
+        include: [{ association: 'grades', attributes: ['gradeLevel'] }]
+    },
     STUDENT: { model: Student, attributes: ['fullName'] }
 };
 
@@ -45,7 +51,8 @@ exports.login = async (req, res) => {
             profileDef
                 ? profileDef.model.findOne({
                     where: { userId: user.userId },
-                    attributes: profileDef.attributes
+                    attributes: profileDef.attributes,
+                    ...(profileDef.include ? { include: profileDef.include } : {})
                 })
                 : null
         ]);
@@ -56,7 +63,13 @@ exports.login = async (req, res) => {
 
         // 3. Lấy fullName và các trường riêng theo role
         const fullName = profile?.fullName ?? null;
-        const gradeLevel = roleName === 'MANAGER' ? profile?.gradeLevel ?? null : null;
+        // Mảng khối từ Manager_Grades; quan lý cũ chưa backfill thì đọc tạm cột cũ
+        const gradeLevels = roleName === 'MANAGER'
+            ? (parseGradeLevels((profile?.grades || []).map(g => g.gradeLevel)).length
+                ? parseGradeLevels((profile?.grades || []).map(g => g.gradeLevel))
+                : parseGradeLevels(profile?.gradeLevel))
+            : [];
+        const gradeLevel = gradeLevels.length ? formatGradeLevels(gradeLevels) : null;
         const status = roleName === 'ASSISTANT' ? profile?.status ?? 0 : null;
 
         // 4. Tạo token
@@ -74,7 +87,7 @@ exports.login = async (req, res) => {
                 email: user.email,
                 role: roleName,
                 fullName,
-                ...(gradeLevel && { gradeLevel }),
+                ...(gradeLevel && { gradeLevel, gradeLevels }),
                 ...(status !== null && { status })
             }
         });
