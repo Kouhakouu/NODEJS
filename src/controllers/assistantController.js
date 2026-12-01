@@ -376,6 +376,11 @@ const getAssistantLessons = async (req, res) => {
                     as: 'lessons',
                     attributes: ['id', 'lessonContent', 'nextHomework', 'totalTaskLength', 'lessonDate', 'isLocked'],
                 }
+            ],
+            // Buổi học mới nhất lên đầu, cũ nhất xuống cuối
+            order: [
+                [{ model: db.Lesson, as: 'lessons' }, 'lessonDate', 'DESC'],
+                [{ model: db.Lesson, as: 'lessons' }, 'id', 'DESC']
             ]
         });
 

@@ -10,6 +10,7 @@ import courseController from "../controllers/courseController";
 import profileController from "../controllers/profileController";
 import adminController from "../controllers/adminController";
 import documentController from "../controllers/documentController";
+import emailTemplateController from "../controllers/emailTemplateController";
 import { authMiddleware, requireRole } from "../services/authMiddleware";
 import { uploadGradedFileMiddleware } from "../services/gradedFileService";
 
@@ -155,6 +156,15 @@ let initWebRoutes = (app) => {
 
     // admin stats
     router.get('/admin/stats', adminOnly, adminController.getAdminStats);
+
+    // template mail kết quả theo công ty: admin quản lý, quản lý chọn khi gửi mail
+    router.get('/email-templates', adminOrManager, emailTemplateController.listTemplateOptions);
+    router.get('/admin/email-templates', adminOnly, emailTemplateController.listTemplates);
+    router.post('/admin/email-templates', adminOnly, emailTemplateController.createTemplate);
+    router.post('/admin/email-templates/preview', adminOnly, emailTemplateController.previewTemplate);
+    router.post('/admin/email-templates/logo', adminOnly, emailTemplateController.uploadLogoMiddleware, emailTemplateController.uploadLogo);
+    router.put('/admin/email-templates/:id', adminOnly, emailTemplateController.updateTemplate);
+    router.delete('/admin/email-templates/:id', adminOnly, emailTemplateController.deleteTemplate);
 
     // khóa học - admin
     router.get('/admin/courses', adminOnly, courseController.getAllCourses);

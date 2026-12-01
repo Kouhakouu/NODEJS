@@ -10,6 +10,7 @@ const {
 } = require('../utils/managerGrades');
 // Lazy-load để cold start không phải nạp nodemailer/handlebars khi request không gửi mail
 const sendLessonResultEmailsBatch = (...args) => require("../services/emailService").sendLessonResultEmailsBatch(...args);
+const renderSubject = (...args) => require("../services/emailService").renderSubject(...args);
 const sendQuizSubmissionEmail = (...args) => require("../services/emailService").sendQuizSubmissionEmail(...args);
 const sendQuizResultEmail = (...args) => require("../services/emailService").sendQuizResultEmail(...args);
 
@@ -1443,6 +1444,7 @@ const describeMailError = (err) => {
 
 // POST /manager/classes/:classId/lessons/:lessonId/send-results-emails?offset=0&limit=5
 // Thêm &studentId=... để chỉ gửi riêng cho 1 học sinh (dùng khi gửi lại mail bị lỗi)
+// &templateId=... = template công ty (CMATH, GOMATH, EDUHUB...) quản lý chọn; bỏ trống thì dùng lesson-result.hbs
 const sendLessonResultsEmails = async (req, res) => {
     try {
         const classId = parseInt(req.params.classId, 10);
@@ -1451,14 +1453,19 @@ const sendLessonResultsEmails = async (req, res) => {
         const offset = Math.max(parseInt(req.query.offset, 10) || 0, 0);
         const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 5, 1), 10);
         const onlyStudentId = req.query.studentId ? parseInt(req.query.studentId, 10) : null;
+        const templateId = req.query.templateId ? parseInt(req.query.templateId, 10) : null;
 
-        const [lesson, cls] = await Promise.all([
+        const [lesson, cls, template] = await Promise.all([
             db.Lesson.findByPk(lessonId),
-            db.Class.findByPk(classId, { attributes: ["id", "className"] })
+            db.Class.findByPk(classId, { attributes: ["id", "className"] }),
+            templateId ? db.EmailTemplate.findByPk(templateId) : null,
         ]);
 
         if (!lesson) return res.status(404).json({ message: "Lesson not found" });
         if (!cls) return res.status(404).json({ message: "Class not found" });
+        if (templateId && !template) {
+            return res.status(400).json({ message: "Template mail đã chọn không còn tồn tại, hãy chọn lại." });
+        }
 
         if (!lesson.isLocked) {
             return res.status(400).json({
@@ -1556,8 +1563,6 @@ const sendLessonResultsEmails = async (req, res) => {
         const totalTaskLength = lesson.totalTaskLength ?? 0;
         const withYPrefix = (text) => (text === "-" ? text : `ý ${text}`);
 
-        const subject = "[CMATH EDUCATION] ĐÁNH GIÁ KẾT QUẢ HỌC TẬP";
-
         let skippedNoEmail = 0;
         let withGradedFile = 0;
         const mailItems = [];
@@ -1594,35 +1599,37 @@ const sendLessonResultsEmails = async (req, res) => {
                 : [];
             if (gradedFileUrl) withGradedFile++;
 
+            const data = {
+                hasGradedFile: Boolean(gradedFileUrl),
+                mail: to,
+                name: safeStr(s.fullName, "-"),
+                day: formatDateVN(lesson.lessonDate),
+                class: safeStr(cls.className, `Lớp ${classId}`),
+                content: safeStr(lesson.lessonContent, "Chưa cập nhật"),
+                comment: safeStr(perf?.comment, "-"),
+
+                previousContent: safeStr(previousLessonContent, "-"),
+                totalTaskLength: safeStr(totalTaskLength, "0"),
+                doneTask: perf ? `${perf.doneTask}/${totalTaskLength}` : "N/A",
+                totalScore: perf ? `${perf.totalScore}/${perf.doneTask} ý` : "N/A",
+                inCorrectTasks: withYPrefix(jsonToText(perf?.incorrectTasks)),
+                missingTasks: withYPrefix(jsonToText(perf?.missingTasks)),
+                presentation: safeStr(perf?.presentation, "-"),
+                skills: safeStr(perf?.skills, "-"),
+                classMaxScore,
+                classMinScore,
+            };
+
             mailItems.push({
                 to,
-                subject,
+                subject: renderSubject(template, data),
                 meta: { ...studentInfo(s), hasGradedFile: Boolean(gradedFileUrl) },
                 attachments,
-                data: {
-                    hasGradedFile: Boolean(gradedFileUrl),
-                    mail: to,
-                    name: safeStr(s.fullName, "-"),
-                    day: formatDateVN(lesson.lessonDate),
-                    class: safeStr(cls.className, `Lớp ${classId}`),
-                    content: safeStr(lesson.lessonContent, "Chưa cập nhật"),
-                    comment: safeStr(perf?.comment, "-"),
-
-                    previousContent: safeStr(previousLessonContent, "-"),
-                    totalTaskLength: safeStr(totalTaskLength, "0"),
-                    doneTask: perf ? `${perf.doneTask}/${totalTaskLength}` : "N/A",
-                    totalScore: perf ? `${perf.totalScore}/${perf.doneTask} ý` : "N/A",
-                    inCorrectTasks: withYPrefix(jsonToText(perf?.incorrectTasks)),
-                    missingTasks: withYPrefix(jsonToText(perf?.missingTasks)),
-                    presentation: safeStr(perf?.presentation, "-"),
-                    skills: safeStr(perf?.skills, "-"),
-                    classMaxScore,
-                    classMinScore,
-                },
+                data,
             });
         }
 
-        const sendResults = await sendLessonResultEmailsBatch(mailItems);
+        const sendResults = await sendLessonResultEmailsBatch(mailItems, template);
 
         let sent = 0;
         let failed = 0;

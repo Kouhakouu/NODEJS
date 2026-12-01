@@ -157,10 +157,11 @@ async function sendLessonResultEmail({ to, subject, data }) {
 // items: [{ to, subject, data, meta, attachments? }] -> trả về kết quả allSettled theo đúng thứ tự items.
 // item.attachments (nếu có) được gửi thêm sau các attachments dùng chung.
 // Khi bật IMAP_SAVE_SENT, mỗi kết quả thành công có thêm value.savedToSent (true/false).
-async function sendBatchTemplatedEmails({ items, templateName, attachments }) {
+// render (tuỳ chọn): hàm data -> html, dùng cho template lưu trong DB thay vì file .hbs
+async function sendBatchTemplatedEmails({ items, templateName, render, attachments }) {
     if (!items || items.length === 0) return [];
 
-    const template = getTemplate(templateName);
+    const template = render || getTemplate(templateName);
     const transporter = nodemailer.createTransport(
         smtpConfig({ pool: true, maxConnections: 3 })
     );
@@ -199,7 +200,75 @@ async function sendBatchTemplatedEmails({ items, templateName, attachments }) {
     return results;
 }
 
-async function sendLessonResultEmailsBatch(items) {
+// ===== Template mail kết quả lưu trong DB (bảng EmailTemplates, mỗi công ty 1 template) =====
+// Trong html: <img src="cid:logo"> = logo công ty (logoUrl), <img src="cid:cmath-logo"> = logo CMATH có sẵn.
+const CID_LOGO_RE = /cid:logo(?![\w-])/;
+const CID_CMATH_LOGO_RE = /cid:cmath-logo(?![\w-])/;
+
+// Cache theo id + updatedAt: admin sửa template thì updatedAt đổi, tự biên dịch lại
+const dbTemplateCache = new Map();
+
+function compileDbTemplate(tpl) {
+    const key = `${tpl.id}:${new Date(tpl.updatedAt).getTime()}`;
+    if (dbTemplateCache.has(key)) return dbTemplateCache.get(key);
+    const compiled = {
+        html: handlebars.compile(tpl.html),
+        // Tiêu đề là text thuần, không escape HTML (tránh "&amp;" trong subject)
+        subject: handlebars.compile(tpl.subject, { noEscape: true }),
+    };
+    dbTemplateCache.set(key, compiled);
+    return compiled;
+}
+
+// Kiểm tra cú pháp Handlebars trước khi lưu (compile() chỉ báo lỗi lúc render). Throw nếu sai.
+function validateTemplateSource(source) {
+    handlebars.precompile(source);
+}
+
+function logoExt(url) {
+    const m = /\.(png|jpe?g|gif|webp|svg)(?:$|\?)/i.exec(url || "");
+    return m ? m[1].toLowerCase() : "png";
+}
+
+function dbTemplateAttachments(tpl) {
+    const list = [];
+    if (CID_CMATH_LOGO_RE.test(tpl.html)) list.push(...LESSON_RESULT_ATTACHMENTS);
+    if (tpl.logoUrl && CID_LOGO_RE.test(tpl.html)) {
+        list.push({ filename: `logo.${logoExt(tpl.logoUrl)}`, href: tpl.logoUrl, cid: "logo" });
+    }
+    return list;
+}
+
+function renderSubject(tpl, data) {
+    if (!tpl) return "[CMATH EDUCATION] ĐÁNH GIÁ KẾT QUẢ HỌC TẬP";
+    return compileDbTemplate(tpl).subject(data).trim();
+}
+
+// Bản xem trước cho admin: thay cid: bằng link/data URI để trình duyệt hiển thị được logo
+let cmathLogoDataUri = null;
+function renderTemplatePreview({ html, subject, logoUrl }, data) {
+    if (!cmathLogoDataUri) {
+        const buf = fs.readFileSync(LESSON_RESULT_ATTACHMENTS[0].path);
+        cmathLogoDataUri = `data:image/png;base64,${buf.toString("base64")}`;
+    }
+    const rendered = handlebars.compile(html)(data)
+        .replace(new RegExp(CID_CMATH_LOGO_RE.source, "g"), cmathLogoDataUri)
+        .replace(new RegExp(CID_LOGO_RE.source, "g"), logoUrl || "");
+    return {
+        html: rendered,
+        subject: handlebars.compile(subject, { noEscape: true })(data).trim(),
+    };
+}
+
+// template: bản ghi EmailTemplate (công ty quản lý chọn). Không truyền thì dùng file lesson-result.hbs như cũ.
+async function sendLessonResultEmailsBatch(items, template) {
+    if (template) {
+        return sendBatchTemplatedEmails({
+            items,
+            render: compileDbTemplate(template).html,
+            attachments: dbTemplateAttachments(template),
+        });
+    }
     return sendBatchTemplatedEmails({
         items,
         templateName: "lesson-result",
@@ -234,4 +303,4 @@ async function sendAssistantCodeEmail({ to, subject, data }) {
     });
 }
 
-module.exports = { sendLessonResultEmail, sendLessonResultEmailsBatch, sendQuizSubmissionEmail, sendQuizResultEmail, sendAssistantCodeEmail };
+module.exports = { sendLessonResultEmail, sendLessonResultEmailsBatch, renderSubject, renderTemplatePreview, validateTemplateSource, sendQuizSubmissionEmail, sendQuizResultEmail, sendAssistantCodeEmail };
