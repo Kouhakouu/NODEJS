@@ -1610,10 +1610,11 @@ const sendLessonResultsEmails = async (req, res) => {
 
                 previousContent: safeStr(previousLessonContent, "-"),
                 totalTaskLength: safeStr(totalTaskLength, "0"),
-                doneTask: perf ? `${perf.doneTask}/${totalTaskLength}` : "N/A",
-                totalScore: perf ? `${perf.totalScore}/${perf.doneTask} ý` : "N/A",
+                // Chưa có dữ liệu chấm bài => coi như chưa làm gì: 0 bài làm, 0 bài đúng, thiếu toàn bộ BTVN
+                doneTask: `${perf?.doneTask ?? 0}/${totalTaskLength}`,
+                totalScore: `${perf?.totalScore ?? 0}/${perf?.doneTask ?? 0} ý`,
                 inCorrectTasks: withYPrefix(jsonToText(perf?.incorrectTasks)),
-                missingTasks: withYPrefix(jsonToText(perf?.missingTasks)),
+                missingTasks: perf ? withYPrefix(jsonToText(perf.missingTasks)) : "Toàn bộ BTVN",
                 presentation: safeStr(perf?.presentation, "-"),
                 skills: safeStr(perf?.skills, "-"),
                 classMaxScore,
