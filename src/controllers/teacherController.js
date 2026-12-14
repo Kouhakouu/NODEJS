@@ -108,6 +108,10 @@ const updateTeacher = async (req, res) => {
 const deleteTeacher = async (req, res) => {
     try {
         const teacherId = parseInt(req.params.id, 10);
+        if (!Number.isInteger(teacherId)) return res.status(400).json({ message: 'ID không hợp lệ.' });
+        // Chỉ xoá khi id đúng là giáo viên — tránh endpoint này xoá nhầm tài khoản admin/học sinh
+        const teacher = await db.Teacher.findByPk(teacherId, { attributes: ['userId'] });
+        if (!teacher) return res.status(404).json({ message: 'Teacher/User not found.' });
         const deleted = await db.User.destroy({ where: { userId: teacherId } });
         if (!deleted) return res.status(404).json({ message: 'Teacher/User not found.' });
         return res.json({ message: 'Teacher deleted successfully!' });
@@ -231,6 +235,18 @@ const getClassStudents = async (req, res) => {
         const teacherId = req.user?.userId;
         if (!teacherId) {
             return res.status(401).json({ error: 'Unauthorized: User not found' });
+        }
+        if (!Number.isInteger(classId)) {
+            return res.status(400).json({ message: 'classId không hợp lệ' });
+        }
+
+        // Giáo viên chỉ xem được lớp mình dạy (danh sách có SĐT/email phụ huynh và điểm của học sinh)
+        const teaches = await db.ClassTeacher.findOne({
+            where: { class_id: classId, teacher_id: teacherId },
+            attributes: ['id']
+        });
+        if (!teaches) {
+            return res.status(404).json({ message: 'Class not found' });
         }
 
         // 1) Lấy lớp cùng danh sách lesson (sessions) và students cơ bản

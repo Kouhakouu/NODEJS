@@ -42,11 +42,105 @@ const sendControllerError = (res, error, fallbackMessage) => {
 
 // Đáp án chuẩn bài test nội quy trợ giảng (đồng bộ với REACTJS/src/app/quiz/page.tsx).
 // Chấm ở server để không bypass được bằng cách gọi thẳng API.
-const QUIZ_ANSWER_KEY = {
-    q1: 'c', q2: 'd', q3: 'b', q4: 'c', q5: 'b', q6: 'c', q7: 'b', q8: 'c',
-    q9: 'a', q10: 'c', q11: 'b', q12: 'c', q13: 'b', q14: 'b', q15: 'b',
-    q16: 'c', q17: 'c', q18: 'a', q19: 'b', q20: 'b', q21: 'd', q22: 'c',
-    q23: 'c', q24: 'c', q25: 'b'
+const { QUIZ_ANSWER_KEY } = require('../utils/quizAnswerKey');
+const { lockLessonStudent } = require('../utils/performanceLock');
+
+// ---------------------------------------------------------------------------
+// Phân quyền theo phân công: trợ giảng chỉ thao tác trên lớp mình được gán (Class_Assistants).
+// requireRole('ASSISTANT') chỉ kiểm vai trò, nên mọi route có :classId / :lessonId
+// phải đi qua 1 trong các middleware dưới đây.
+// ---------------------------------------------------------------------------
+const isAssignedToClass = async (assistantId, classId) => {
+    const row = await db.Class_Assistant.findOne({
+        where: { classId, assistantId },
+        attributes: ['classId']
+    });
+    return Boolean(row);
+};
+
+// Lớp lấy từ req.params[paramName] phải được phân công cho trợ giảng;
+// nếu route có :lessonId thì buổi học đó cũng phải thuộc lớp này.
+const ensureAssignedClass = (paramName = 'classId') => async (req, res, next) => {
+    try {
+        const classId = parseInt(req.params[paramName], 10);
+        if (!Number.isInteger(classId)) {
+            return res.status(400).json({ message: 'classId không hợp lệ' });
+        }
+        if (!(await isAssignedToClass(req.user.userId, classId))) {
+            return res.status(403).json({ message: 'Bạn không được phân công vào lớp này.' });
+        }
+        if (req.params.lessonId !== undefined) {
+            const lessonId = parseInt(req.params.lessonId, 10);
+            const link = Number.isInteger(lessonId)
+                ? await db.LessonClass.findOne({ where: { lessonId, classId }, attributes: ['lessonId'] })
+                : null;
+            if (!link) {
+                return res.status(404).json({ message: 'Không tìm thấy buổi học trong lớp này' });
+            }
+        }
+        return next();
+    } catch (error) {
+        console.error('ensureAssignedClass error:', error);
+        return res.status(500).json({ message: 'Lỗi kiểm tra quyền với lớp học' });
+    }
+};
+
+// Route chỉ có :lessonId: buổi học phải thuộc 1 lớp được phân công cho trợ giảng.
+const ensureAssignedLesson = async (req, res, next) => {
+    try {
+        const lessonId = parseInt(req.params.lessonId, 10);
+        if (!Number.isInteger(lessonId)) {
+            return res.status(400).json({ message: 'lessonId không hợp lệ' });
+        }
+        const [rows] = await db.sequelize.query(`
+            SELECT 1 FROM "Lesson_Classes" lc
+            JOIN "Class_Assistants" ca ON ca."classId" = lc."classId"
+            WHERE lc."lessonId" = :lessonId AND ca."assistantId" = :assistantId
+            LIMIT 1
+        `, { replacements: { lessonId, assistantId: req.user.userId } });
+        if (rows.length === 0) {
+            return res.status(404).json({ message: 'Không tìm thấy buổi học trong lớp bạn được phân công' });
+        }
+        return next();
+    } catch (error) {
+        console.error('ensureAssignedLesson error:', error);
+        return res.status(500).json({ message: 'Lỗi kiểm tra quyền với buổi học' });
+    }
+};
+
+// Trợ giảng chưa kích hoạt (status !== 1, chưa qua test nội quy) không được dùng các API nghiệp vụ.
+// Frontend có AssistantGuard nhưng chỉ đọc localStorage nên phải chặn cả ở server.
+const requireActiveAssistant = async (req, res, next) => {
+    try {
+        const assistant = await db.Assistant.findByPk(req.user.userId, { attributes: ['userId', 'status'] });
+        if (!assistant) {
+            return res.status(404).json({ message: 'Không tìm thấy trợ giảng.' });
+        }
+        if (assistant.status !== 1) {
+            return res.status(403).json({ message: 'Tài khoản trợ giảng chưa được kích hoạt. Vui lòng hoàn thành bài test nội quy.' });
+        }
+        return next();
+    } catch (error) {
+        console.error('requireActiveAssistant error:', error);
+        return res.status(500).json({ message: 'Lỗi kiểm tra trạng thái tài khoản' });
+    }
+};
+
+// Kiểm tra số liệu chấm bài: số nguyên/số thực không âm, không vượt số ý của buổi.
+// Trả về chuỗi lỗi hoặc null nếu hợp lệ.
+const validatePerformanceNumbers = ({ doneTask, totalScore }, totalTaskLength) => {
+    const isNum = (v) => typeof v === 'number' && Number.isFinite(v);
+    if (doneTask !== undefined && doneTask !== null) {
+        if (!isNum(doneTask) || !Number.isInteger(doneTask) || doneTask < 0) return 'Số bài đã làm không hợp lệ.';
+        if (Number.isInteger(totalTaskLength) && totalTaskLength > 0 && doneTask > totalTaskLength) {
+            return `Số bài đã làm vượt quá số bài của buổi (${totalTaskLength}).`;
+        }
+    }
+    if (totalScore !== undefined && totalScore !== null) {
+        if (!isNum(totalScore) || totalScore < 0) return 'Số bài đúng không hợp lệ.';
+        if (isNum(doneTask) && totalScore > doneTask) return 'Số bài đúng không được lớn hơn số bài đã làm.';
+    }
+    return null;
 };
 // Số câu đúng tối thiểu để được cấp mã kích hoạt
 const QUIZ_PASS_THRESHOLD = 20;
@@ -325,7 +419,6 @@ const getAssistantClasses = async (req, res) => {
 const getClassStudentDetail = async (req, res) => {
     try {
         const classId = parseInt(req.params.id, 10);
-        console.log("Fetching class details for ID:", classId);
 
         const classDetail = await db.Class.findByPk(classId, {
             include: [
@@ -347,7 +440,6 @@ const getClassStudentDetail = async (req, res) => {
 
 
         if (!classDetail) {
-            console.log("⚠️ Class not found:", classId);
             return res.status(404).json({ message: 'Class not found' });
         }
 
@@ -357,7 +449,6 @@ const getClassStudentDetail = async (req, res) => {
             students: classDetail.students || []
         };
 
-        console.log("✅ Class details retrieved:", response);
         return res.status(200).json(response);
     } catch (e) {
         console.error("❌ Error fetching class details:", e);
@@ -368,7 +459,6 @@ const getClassStudentDetail = async (req, res) => {
 const getAssistantLessons = async (req, res) => {
     try {
         const classId = parseInt(req.params.id, 10);
-        console.log(req.params.id)
         let classroom = await db.Class.findByPk(classId, {
             include: [
                 {
@@ -440,7 +530,9 @@ const getLessonStudentsPerformance = async (req, res) => {
                         attributes: ['id'],
                         through: { attributes: [] }
                     }
-                ]
+                ],
+                // Nếu (hiếm) có 2 bản ghi cho cùng học sinh: lấy bản mới nhất, cùng quy tắc với mail kết quả
+                order: [['id', 'DESC']]
             })
         ]);
 
@@ -490,25 +582,50 @@ const getLessonStudentsPerformance = async (req, res) => {
 };
 
 const postSaveStudentPerformance = async (req, res) => {
-    const { studentId, lessonId, performance } = req.body;
+    const { performance } = req.body || {};
+    // lessonId lấy từ URL (đã được ensureAssignedClass xác thực thuộc lớp của trợ giảng),
+    // không tin lessonId trong body để tránh ghi điểm sang buổi của lớp khác.
+    const lessonId = parseInt(req.params.lessonId, 10);
+    const studentId = parseInt(req.body?.studentId, 10);
+    const bodyLessonId = req.body?.lessonId;
 
     // Validate input trước, rồi mới query DB
-    if (!studentId || !lessonId || !performance) {
+    if (!Number.isInteger(studentId) || !Number.isInteger(lessonId) || !performance || typeof performance !== 'object') {
         return res.status(400).json({ message: 'Student ID, Lesson ID và dữ liệu performance là bắt buộc.' });
     }
-
-    const checkLesson = await db.Lesson.findByPk(lessonId, { attributes: ['id', 'isLocked'] });
-    if (checkLesson && checkLesson.isLocked) {
-        return res.status(403).json({ message: 'Buổi học đã bị chốt kết quả, không thể chỉnh sửa điểm số!' });
+    if (bodyLessonId !== undefined && parseInt(bodyLessonId, 10) !== lessonId) {
+        return res.status(400).json({ message: 'Lesson ID trong dữ liệu không khớp với đường dẫn.' });
     }
+
     const { doneTask, totalScore, incorrectTasks, missingTasks, presentation, skills, comment } = performance;
 
     const formattedIncorrectTasks = Array.isArray(incorrectTasks) ? incorrectTasks.join("; ") : incorrectTasks;
     const formattedMissingTasks = Array.isArray(missingTasks) ? missingTasks.join("; ") : missingTasks;
 
-    const t = await db.sequelize.transaction();
-
+    let t;
     try {
+        const [checkLesson, lessonStudent] = await Promise.all([
+            db.Lesson.findByPk(lessonId, { attributes: ['id', 'isLocked', 'totalTaskLength'] }),
+            db.LessonStudent.findOne({ where: { lessonId, studentId }, attributes: ['lessonId'] })
+        ]);
+        if (!checkLesson) {
+            return res.status(404).json({ message: 'Buổi học không tồn tại.' });
+        }
+        if (checkLesson.isLocked) {
+            return res.status(403).json({ message: 'Buổi học đã bị chốt kết quả, không thể chỉnh sửa điểm số!' });
+        }
+        if (!lessonStudent) {
+            return res.status(404).json({ message: 'Học sinh không có trong danh sách buổi học.' });
+        }
+        const invalid = validatePerformanceNumbers({ doneTask, totalScore }, checkLesson.totalTaskLength);
+        if (invalid) {
+            return res.status(400).json({ message: invalid });
+        }
+
+        t = await db.sequelize.transaction();
+        // Xếp hàng các request lưu cùng (buổi, học sinh) để không tạo 2 bản ghi kết quả
+        await lockLessonStudent(db.sequelize, lessonId, studentId, t);
+
         const existingPerformance = await db.StudentPerformance.findOne({
             include: [
                 {
@@ -563,7 +680,7 @@ const postSaveStudentPerformance = async (req, res) => {
         await t.commit();
         return res.status(200).json({ message: 'Lưu kết quả học tập thành công!', studentPerformance: performanceRecord });
     } catch (error) {
-        await t.rollback();
+        if (t && !t.finished) await t.rollback();
         console.error(error);
         return res.status(500).json({ message: error.message || 'Lỗi khi lưu kết quả học tập.' });
     }
@@ -787,7 +904,8 @@ const updateLessonContent = async (req, res) => {
 
 const getLessonInfo = async (req, res) => {
     try {
-        const classId = parseInt(req.params.classId, 10);
+        // Route: /assistant/classes/:id/lessons/:lessonId
+        const classId = parseInt(req.params.classId ?? req.params.id, 10);
         const lessonId = parseInt(req.params.lessonId, 10);
 
         // (Tùy chọn) Kiểm tra buổi học có thực sự thuộc lớp không
@@ -824,14 +942,20 @@ const updateStudentAttendance = async (req, res) => {
             return res.status(403).json({ message: 'Buổi học đã bị chốt, không thể thay đổi trạng thái điểm danh!' });
         }
 
-        const { attendance } = req.body; // Giá trị boolean gửi từ frontend
+        const { attendance } = req.body || {}; // Giá trị boolean gửi từ frontend
+        if (typeof attendance !== 'boolean' || !Number.isInteger(studentId)) {
+            return res.status(400).json({ message: 'Dữ liệu điểm danh không hợp lệ.' });
+        }
 
-        // Sử dụng upsert để: Cập nhật nếu đã có dòng này, Tạo mới nếu chưa có
-        await db.LessonStudent.upsert({
-            lessonId: lessonId,
-            studentId: studentId,
-            attendance: attendance
-        });
+        // Chỉ cập nhật học sinh đã có trong snapshot của buổi học; KHÔNG upsert
+        // (upsert sẽ thêm học sinh lạ vào buổi → hiện trong bảng điểm và bị gửi mail kết quả).
+        const [affected] = await db.LessonStudent.update(
+            { attendance },
+            { where: { lessonId, studentId } }
+        );
+        if (affected === 0) {
+            return res.status(404).json({ message: 'Học sinh không có trong danh sách buổi học.' });
+        }
 
         return res.status(200).json({ message: 'Cập nhật điểm danh thành công' });
     } catch (e) {
@@ -900,6 +1024,9 @@ const generateAiCommentForStudent = async (req, res) => {
         }
 
         const lessonStudent = await db.LessonStudent.findOne({ where: { lessonId, studentId } });
+        if (!lessonStudent) {
+            return res.status(404).json({ message: 'Học sinh không có trong danh sách buổi học.' });
+        }
 
         const comment = await aiService.generateComment({
             totalTaskLength: lesson.totalTaskLength,
@@ -1032,6 +1159,9 @@ const generateAiCommentForLesson = async (req, res) => {
 };
 
 module.exports = {
+    ensureAssignedClass,
+    ensureAssignedLesson,
+    requireActiveAssistant,
     getAssistantInfo: getAssistantInfo,
     createAssistant: createAssistant,
     requestVerificationCode: requestVerificationCode,

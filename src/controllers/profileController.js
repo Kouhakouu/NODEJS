@@ -90,7 +90,10 @@ const updateProfile = async (req, res) => {
                         DOB: body.DOB,
                         school: body.school,
                         parentPhoneNumber: body.parentPhoneNumber,
-                        parentEmail: body.parentEmail,
+                        // '' vẫn chạy validator isEmail → lỗi 500; để trống thì lưu null
+                        parentEmail: typeof body.parentEmail === 'string' && body.parentEmail.trim() === ''
+                            ? null
+                            : body.parentEmail,
                     },
                     { where: { userId } }
                 );

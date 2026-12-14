@@ -32,12 +32,12 @@ module.exports = (sequelize, DataTypes) => {
         },
         // File PDF bài tập đã chấm (trợ giảng upload lên Cloudinary), gửi kèm mail kết quả cho phụ huynh
         gradedFileUrl: {
-            type: DataTypes.STRING,
+            type: DataTypes.TEXT, // migration 20250101000032
             allowNull: true
         },
         // public_id của Cloudinary - cần để xóa/thay file trên cloud
         gradedFilePublicId: {
-            type: DataTypes.STRING,
+            type: DataTypes.TEXT, // migration 20250101000032
             allowNull: true
         },
         gradedFileName: {

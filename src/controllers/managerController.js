@@ -1,5 +1,6 @@
 const bcrypt = require('bcrypt');
 const db = require('../models');
+const { lockLessonStudent } = require('../utils/performanceLock');
 const { safeStr, formatDateVN, toVNYmd, jsonToText } = require("../utils/emailHelpers");
 const {
     parseGradeLevels,
@@ -273,14 +274,17 @@ const createLesson = async (req, res) => {
             transaction: t
         });
 
-        if (studentLinks.length > 0) {
+        // Student_Classes chưa có unique index nên có thể trùng (classId, studentId):
+        // khử trùng trước khi snapshot để không vi phạm khóa chính của Lesson_Students
+        const uniqueStudentIds = [...new Set(studentLinks.map(s => s.studentId))];
+        if (uniqueStudentIds.length > 0) {
             await db.LessonStudent.bulkCreate(
-                studentLinks.map(s => ({
+                uniqueStudentIds.map(studentId => ({
                     lessonId: newLesson.id,
-                    studentId: s.studentId,
+                    studentId,
                     attendance: true
                 })),
-                { transaction: t }
+                { transaction: t, ignoreDuplicates: true }
             );
         }
 
@@ -1267,14 +1271,20 @@ const updateStudentAttendance = async (req, res) => {
     try {
         const lessonId = parseInt(req.params.lessonId, 10);
         const studentId = parseInt(req.params.studentId, 10);
-        const { attendance } = req.body; // true/false
+        const { attendance } = req.body || {}; // true/false
+        if (typeof attendance !== 'boolean' || !Number.isInteger(studentId)) {
+            return res.status(400).json({ message: 'Dữ liệu điểm danh không hợp lệ.' });
+        }
 
-        // Dùng upsert giống như bên assistant để đảm bảo dữ liệu được cập nhật hoặc tạo mới
-        await db.LessonStudent.upsert({
-            lessonId: lessonId,
-            studentId: studentId,
-            attendance: attendance
-        });
+        // Chỉ cập nhật học sinh có trong snapshot của buổi; KHÔNG upsert
+        // (upsert thêm học sinh lạ vào buổi → bị gửi nhầm mail kết quả cho phụ huynh)
+        const [affected] = await db.LessonStudent.update(
+            { attendance },
+            { where: { lessonId, studentId } }
+        );
+        if (affected === 0) {
+            return res.status(404).json({ message: 'Học sinh không có trong danh sách buổi học.' });
+        }
 
         return res.status(200).json({ message: 'Cập nhật điểm danh thành công' });
     } catch (e) {
@@ -1406,8 +1416,14 @@ const toggleLessonLock = async (req, res) => {
             return res.status(404).json({ message: 'Lesson not found' });
         }
 
-        // Đảo ngược trạng thái hiện tại (True -> False, False -> True)
-        const newStatus = !lesson.isLocked;
+        // Client gửi trạng thái mong muốn { isLocked: true|false } để thao tác idempotent
+        // (giao diện cũ/tab khác đã chốt rồi thì bấm "Chốt" không bị đảo thành mở khoá).
+        // Không gửi body thì giữ hành vi cũ: đảo trạng thái.
+        const desired = req.body?.isLocked;
+        if (desired !== undefined && typeof desired !== 'boolean') {
+            return res.status(400).json({ message: 'isLocked phải là true/false' });
+        }
+        const newStatus = typeof desired === 'boolean' ? desired : !lesson.isLocked;
 
         await lesson.update({ isLocked: newStatus });
 
@@ -1606,7 +1622,12 @@ const sendLessonResultsEmails = async (req, res) => {
                 day: formatDateVN(lesson.lessonDate),
                 class: safeStr(cls.className, `Lớp ${classId}`),
                 content: safeStr(lesson.lessonContent, "Chưa cập nhật"),
-                comment: safeStr(perf?.comment, "-"),
+                // Chưa có nhận xét mà cũng chưa nộp BTVN (chưa chấm, hoặc 0 bài làm/0 bài đúng)
+                // thì ghi rõ cho phụ huynh, khớp với cột Nhận xét trên trang quản lý
+                comment: safeStr(
+                    perf?.comment,
+                    !perf || (!perf.doneTask && !perf.totalScore) ? "Con chưa nộp bài tập về nhà." : "-"
+                ),
 
                 previousContent: safeStr(previousLessonContent, "-"),
                 totalTaskLength: safeStr(totalTaskLength, "0"),
@@ -1688,32 +1709,8 @@ const sendLessonResultsEmails = async (req, res) => {
     }
 };
 
-//trợ giảng test nội quy
-const QUIZ_ANSWER_KEY = {
-    q1: "c",
-    q2: "d",
-    q3: "b",
-    q4: "c",
-    q5: "b",
-    q6: "c",
-    q7: "b",
-    q8: "c",
-    q9: "a",
-    q10: "c",
-    q11: "b",
-    q12: "c",
-    q13: "b",
-    q14: "b",
-    q15: "b",
-    q16: "c",
-    q17: "c",
-    q18: "a",
-    q19: "b",
-    q20: "c",
-    q21: "d",
-    q22: "b",
-    q23: "b",
-};
+//trợ giảng test nội quy — đáp án dùng chung với assistantController (utils/quizAnswerKey)
+const { QUIZ_ANSWER_KEY, QUIZ_QUESTION_COUNT } = require("../utils/quizAnswerKey");
 
 const isEmail = (s) => typeof s === "string" && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(s);
 
@@ -1723,6 +1720,10 @@ const submitQuizAnswers = async (req, res) => {
 
         if (!Array.isArray(answers) || answers.length === 0) {
             return res.status(400).json({ message: "Invalid payload: answers is required." });
+        }
+        // Chặn payload phình to (mail gửi đi chứa toàn bộ câu trả lời)
+        if (answers.length > QUIZ_QUESTION_COUNT) {
+            return res.status(400).json({ message: "Invalid payload: too many answers." });
         }
 
         // 1) mail quản lý (fixed)
@@ -1769,8 +1770,10 @@ const submitQuizAnswers = async (req, res) => {
 
         const wrongAnswers = details.filter((d) => !d.isCorrect);
 
-        // 3) gửi mail cho user nếu contact là email
-        const userEmail = isEmail(contact) ? contact : null;
+        // 3) gửi mail kết quả về email TÀI KHOẢN đang đăng nhập (không dùng "contact" tự nhập,
+        //    tránh biến endpoint thành nơi gửi mail tới địa chỉ bất kỳ bằng SMTP công ty)
+        const account = await db.User.findByPk(req.user.userId, { attributes: ["email"] });
+        const userEmail = account && isEmail(account.email) ? account.email : null;
         const subjectUser = process.env.QUIZ_RESULT_SUBJECT || "[CMATH EDUCATION] Kết quả Quiz nội quy";
 
         const resultData = {
@@ -1901,7 +1904,8 @@ const getManagerDashboardStats = async (req, res) => {
             const monday = new Date(date);
             monday.setDate(date.getDate() - (date.getDay() + 6) % 7);
             const label = `${String(monday.getDate()).padStart(2, '0')}/${String(monday.getMonth() + 1).padStart(2, '0')}`;
-            return { key: `${thu.getFullYear()}-${weekNum}`, label };
+            // Đệm 2 chữ số để sort chuỗi đúng thứ tự ("2026-09" < "2026-10")
+            return { key: `${thu.getFullYear()}-${String(weekNum).padStart(2, '0')}`, label };
         };
 
         // Gán mỗi lessonId vào tuần tương ứng
@@ -1948,7 +1952,452 @@ const getManagerDashboardStats = async (req, res) => {
     }
 };
 
+// ---------------------------------------------------------------------------
+// Chặn truy cập chéo khối: middleware cho các route /manager/... có classId / lessonId.
+// Trước đây vài route (danh sách buổi, kết quả buổi học, điểm danh, chốt, gửi mail)
+// chỉ kiểm tra role MANAGER nên quản lý khối 6 vẫn đọc/sửa được lớp khối 9.
+// ---------------------------------------------------------------------------
+
+// Lớp lấy từ req.params[paramName] (hoặc req.body.classId) phải thuộc khối của quản lý.
+// Nếu route có cả :lessonId thì buổi học đó cũng phải thuộc lớp này.
+const ensureManagedClass = (paramName = 'classId') => async (req, res, next) => {
+    try {
+        const classId = parseInt(req.params[paramName] ?? req.body?.classId, 10);
+        if (!Number.isInteger(classId)) {
+            return res.status(400).json({ message: 'classId không hợp lệ' });
+        }
+        await getManagedClass(req.user.userId, classId);
+
+        if (req.params.lessonId !== undefined) {
+            const lessonId = parseInt(req.params.lessonId, 10);
+            const link = Number.isInteger(lessonId)
+                ? await db.LessonClass.findOne({ where: { lessonId, classId }, attributes: ['lessonId'] })
+                : null;
+            if (!link) {
+                return res.status(404).json({ message: 'Không tìm thấy buổi học trong lớp này' });
+            }
+        }
+        return next();
+    } catch (error) {
+        return sendControllerError(res, error, 'Không có quyền với lớp này');
+    }
+};
+
+// Route chỉ có :lessonId (điểm danh, chốt kết quả): buổi học phải thuộc 1 lớp trong khối của quản lý.
+const ensureManagedLesson = async (req, res, next) => {
+    try {
+        const lessonId = parseInt(req.params.lessonId, 10);
+        if (!Number.isInteger(lessonId)) {
+            return res.status(400).json({ message: 'lessonId không hợp lệ' });
+        }
+        const gradeLevels = parseGradeLevels(await getManagerGradeLevels(req.user.userId));
+        // Không có khối nào => không khớp (IN ('') không trùng gradeLevel thật)
+        const [rows] = await db.sequelize.query(`
+            SELECT 1 FROM "Lesson_Classes" lc
+            JOIN "Classes" c ON c.id = lc."classId"
+            WHERE lc."lessonId" = :lessonId AND c."gradeLevel" IN (:gradeLevels)
+            LIMIT 1
+        `, { replacements: { lessonId, gradeLevels: gradeLevels.length ? gradeLevels : [''] } });
+        if (rows.length === 0) {
+            return res.status(404).json({ message: 'Không tìm thấy buổi học trong khối bạn quản lý' });
+        }
+        return next();
+    } catch (error) {
+        return sendControllerError(res, error, 'Không có quyền với buổi học này');
+    }
+};
+
+// ---------------------------------------------------------------------------
+// Tổng quan BTVN của khối - GET /manager/homework-overview?gradeLevel=7&weeks=8
+//
+// Trả dữ liệu dạng "thô gọn" (buổi học + từng ô học sinh x buổi), frontend tự
+// tổng hợp thành biểu đồ xu hướng, phân bố, heatmap và danh sách cần chú ý.
+// Lý do: cùng một bộ dữ liệu phục vụ nhiều góc nhìn/bộ lọc mà không phải gọi lại API.
+//
+// Quy ước:
+//   - Tỉ lệ đúng  = totalScore / totalTaskLength (chuẩn hoá vì mỗi buổi số ý khác nhau)
+//   - Đã nộp     = có performance và (doneTask > 0 hoặc totalScore > 0)
+//   - Buổi "đã chấm" (graded) = đã chốt hoặc có ít nhất 1 học sinh có điểm.
+//   - Chỉ buổi ĐÃ CHỐT mới kết luận HS "chưa nộp"; buổi chưa chốt thì HS chưa có điểm
+//     coi là "chưa có điểm" (frontend xử lý) để không báo động sai khi trợ giảng đang chấm dở.
+// ---------------------------------------------------------------------------
+const getHomeworkOverview = async (req, res) => {
+    try {
+        const managerId = req.user.userId;
+        const allGrades = await getManagerGradeLevels(managerId);
+
+        const requestedGrade = req.query.gradeLevel ? String(req.query.gradeLevel).trim() : '';
+        if (requestedGrade && !allGrades.some(g => g.toLowerCase() === requestedGrade.toLowerCase())) {
+            return res.status(403).json({ message: 'Bạn không quản lý khối này.' });
+        }
+        const gradeFilter = requestedGrade ? [requestedGrade] : allGrades;
+        const weeks = Math.min(Math.max(parseInt(req.query.weeks, 10) || 8, 1), 52);
+
+        const classes = await db.Class.findAll({
+            where: { gradeLevel: gradeLevelWhere(gradeFilter) },
+            attributes: ['id', 'className', 'gradeLevel'],
+            order: [['className', 'ASC']]
+        });
+
+        const base = {
+            grades: allGrades,
+            gradeLevel: requestedGrade || null,
+            weeks,
+            classes: classes.map(c => ({ id: c.id, className: c.className, gradeLevel: c.gradeLevel })),
+            lessons: [],
+            students: [],
+            records: []
+        };
+        if (classes.length === 0) return res.status(200).json(base);
+
+        const classIds = classes.map(c => c.id);
+        const since = new Date(Date.now() - weeks * 7 * 24 * 60 * 60 * 1000);
+
+        const [lessonRows] = await db.sequelize.query(`
+            SELECT l.id, lc."classId", l."lessonDate", l."totalTaskLength", l."isLocked"
+            FROM "Lesson_Classes" lc
+            JOIN "Lessons" l ON l.id = lc."lessonId"
+            WHERE lc."classId" IN (:classIds) AND l."lessonDate" >= :since
+            ORDER BY l."lessonDate" ASC, l.id ASC
+        `, { replacements: { classIds, since } });
+
+        if (lessonRows.length === 0) return res.status(200).json(base);
+        const lessonIds = lessonRows.map(l => l.id);
+
+        const [[attendanceRows], [perfRows]] = await Promise.all([
+            db.sequelize.query(`
+                SELECT ls."lessonId", ls."studentId", ls.attendance
+                FROM "Lesson_Students" ls
+                WHERE ls."lessonId" IN (:lessonIds)
+            `, { replacements: { lessonIds } }),
+            db.sequelize.query(`
+                SELECT spl."lessonId", sps."studentId", sp."doneTask", sp."totalScore"
+                FROM "StudentPerformance_Lessons" spl
+                JOIN "StudentPerformances" sp ON sp.id = spl."studentPerformanceId"
+                JOIN "StudentPerformance_Students" sps ON sps."studentPerformanceId" = sp.id
+                WHERE spl."lessonId" IN (:lessonIds)
+            `, { replacements: { lessonIds } })
+        ]);
+
+        // Gộp điểm danh + điểm vào 1 ô (lessonId, studentId)
+        const cells = new Map();
+        const keyOf = (l, s) => `${l}_${s}`;
+        for (const r of attendanceRows) {
+            cells.set(keyOf(r.lessonId, r.studentId), {
+                lessonId: r.lessonId, studentId: r.studentId,
+                attendance: Boolean(r.attendance), doneTask: null, totalScore: null
+            });
+        }
+        const gradedLessons = new Set();
+        for (const r of perfRows) {
+            const k = keyOf(r.lessonId, r.studentId);
+            // Học sinh có điểm nhưng không còn trong snapshot buổi học: vẫn giữ để không mất dữ liệu
+            const cell = cells.get(k) || {
+                lessonId: r.lessonId, studentId: r.studentId,
+                attendance: true, doneTask: null, totalScore: null
+            };
+            // Nếu lỡ có 2 bản ghi performance cho cùng ô thì giữ bản có điểm cao hơn
+            const done = r.doneTask == null ? null : Number(r.doneTask);
+            const score = r.totalScore == null ? null : Number(r.totalScore);
+            if (cell.totalScore == null || (score ?? -1) > cell.totalScore) {
+                cell.doneTask = done;
+                cell.totalScore = score;
+            }
+            cells.set(k, cell);
+            if ((done ?? 0) > 0 || (score ?? 0) > 0) gradedLessons.add(r.lessonId);
+        }
+
+        const studentIds = [...new Set([...cells.values()].map(c => c.studentId))];
+        const students = studentIds.length
+            ? await db.Student.findAll({
+                where: { id: { [db.Sequelize.Op.in]: studentIds } },
+                attributes: ['id', 'fullName']
+            })
+            : [];
+
+        return res.status(200).json({
+            ...base,
+            lessons: lessonRows.map(l => {
+                const [y, m, d] = toVNYmd(l.lessonDate);
+                return {
+                    id: l.id,
+                    classId: l.classId,
+                    // Ngày theo giờ VN dạng YYYY-MM-DD để frontend nhóm tuần không lệch múi giờ
+                    date: `${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`,
+                    totalTasks: Number(l.totalTaskLength) || 0,
+                    isLocked: Boolean(l.isLocked),
+                    graded: Boolean(l.isLocked) || gradedLessons.has(l.id)
+                };
+            }),
+            students: students
+                .map(s => ({ id: s.id, fullName: s.fullName }))
+                .sort((a, b) => a.fullName.localeCompare(b.fullName, 'vi')),
+            // [lessonId, studentId, attendance(0/1), doneTask|null, totalScore|null]
+            records: [...cells.values()].map(c => [
+                c.lessonId, c.studentId, c.attendance ? 1 : 0, c.doneTask, c.totalScore
+            ])
+        });
+    } catch (error) {
+        console.error('getHomeworkOverview error:', error);
+        return sendControllerError(res, error, 'Lỗi khi tải tổng quan BTVN');
+    }
+};
+
+// incorrectTasks / missingTasks lưu JSON: [] | ["b1","b2"] | "b1; b2" | "\"b1\"" -> chuỗi gọn hoặc null
+const tasksToText = (value) => {
+    if (value === null || value === undefined) return null;
+    let v = value;
+    if (typeof v === 'string') {
+        try { v = JSON.parse(v); } catch { /* chuỗi thường */ }
+    }
+    const text = Array.isArray(v) ? v.map(x => String(x).trim()).filter(Boolean).join('; ') : String(v);
+    const cleaned = text.replace(/"/g, '').trim();
+    return cleaned || null;
+};
+
+// ---------------------------------------------------------------------------
+// Toàn bộ kết quả BTVN của 1 học sinh - GET /manager/students/:studentId/homework
+// Chỉ gồm các buổi thuộc lớp trong khối của quản lý (không giới hạn thời gian).
+// Mỗi buổi kèm TB tỉ lệ đúng của lớp để quản lý so sánh.
+// ---------------------------------------------------------------------------
+const getStudentHomework = async (req, res) => {
+    try {
+        const studentId = parseInt(req.params.studentId, 10);
+        if (!Number.isInteger(studentId)) {
+            return res.status(400).json({ message: 'studentId không hợp lệ' });
+        }
+        const gradeLevels = parseGradeLevels(await getManagerGradeLevels(req.user.userId));
+        const grades = gradeLevels.length ? gradeLevels : [''];
+
+        const [student, [classRows], [perfRows], [rosterRows]] = await Promise.all([
+            db.Student.findByPk(studentId, {
+                attributes: ['id', 'fullName', 'DOB', 'school', 'parentPhoneNumber', 'parentEmail']
+            }),
+            // Lớp hiện tại của học sinh trong khối của quản lý
+            db.sequelize.query(`
+                SELECT c.id, c."className", c."gradeLevel"
+                FROM "Student_Classes" sc JOIN "Classes" c ON c.id = sc."classId"
+                WHERE sc."studentId" = :studentId AND c."gradeLevel" IN (:grades)
+                ORDER BY c."className"
+            `, { replacements: { studentId, grades } }),
+            db.sequelize.query(`
+                SELECT spl."lessonId", sp."doneTask", sp."totalScore", sp."incorrectTasks", sp."missingTasks",
+                       sp.presentation, sp.skills, sp.comment
+                FROM "StudentPerformance_Students" sps
+                JOIN "StudentPerformances" sp ON sp.id = sps."studentPerformanceId"
+                JOIN "StudentPerformance_Lessons" spl ON spl."studentPerformanceId" = sp.id
+                WHERE sps."studentId" = :studentId
+            `, { replacements: { studentId } }),
+            db.sequelize.query(`
+                SELECT ls."lessonId", ls.attendance, ls."gradedFileUrl", ls."gradedFileName"
+                FROM "Lesson_Students" ls WHERE ls."studentId" = :studentId
+            `, { replacements: { studentId } })
+        ]);
+
+        if (!student) return res.status(404).json({ message: 'Không tìm thấy học sinh' });
+
+        const lessonIds = [...new Set([...perfRows, ...rosterRows].map(r => r.lessonId))];
+        const [lessonRows] = lessonIds.length
+            ? await db.sequelize.query(`
+                SELECT l.id, l."lessonDate", l."totalTaskLength", l."isLocked", l."lessonContent",
+                       c.id AS "classId", c."className"
+                FROM "Lessons" l
+                JOIN "Lesson_Classes" lc ON lc."lessonId" = l.id
+                JOIN "Classes" c ON c.id = lc."classId"
+                WHERE l.id IN (:lessonIds) AND c."gradeLevel" IN (:grades)
+                ORDER BY l."lessonDate" DESC, l.id DESC
+            `, { replacements: { lessonIds, grades } })
+            : [[]];
+
+        // Học sinh không thuộc lớp nào và không có buổi nào trong khối => không lộ thông tin
+        if (classRows.length === 0 && lessonRows.length === 0) {
+            return res.status(404).json({ message: 'Học sinh không thuộc khối bạn quản lý' });
+        }
+
+        // TB lớp mỗi buổi: trung bình điểm của các HS đã nộp (doneTask > 0 hoặc totalScore > 0)
+        const visibleLessonIds = lessonRows.map(l => l.id);
+        const [avgRows] = visibleLessonIds.length
+            ? await db.sequelize.query(`
+                SELECT spl."lessonId", AVG(CAST(sp."totalScore" AS FLOAT)) AS "avgScore", COUNT(*) AS submitted
+                FROM "StudentPerformance_Lessons" spl
+                JOIN "StudentPerformances" sp ON sp.id = spl."studentPerformanceId"
+                WHERE spl."lessonId" IN (:lessonIds) AND (sp."doneTask" > 0 OR sp."totalScore" > 0)
+                GROUP BY spl."lessonId"
+            `, { replacements: { lessonIds: visibleLessonIds } })
+            : [[]];
+
+        const perfMap = new Map();
+        for (const p of perfRows) {
+            const prev = perfMap.get(p.lessonId);
+            if (!prev || Number(p.totalScore ?? -1) > Number(prev.totalScore ?? -1)) perfMap.set(p.lessonId, p);
+        }
+        const rosterMap = new Map(rosterRows.map(r => [r.lessonId, r]));
+        const avgMap = new Map(avgRows.map(r => [r.lessonId, Number(r.avgScore)]));
+
+        return res.status(200).json({
+            student: {
+                id: student.id,
+                fullName: student.fullName,
+                DOB: student.DOB,
+                school: student.school,
+                parentPhoneNumber: student.parentPhoneNumber,
+                parentEmail: student.parentEmail
+            },
+            classes: classRows,
+            lessons: lessonRows.map(l => {
+                const [y, m, d] = toVNYmd(l.lessonDate);
+                const p = perfMap.get(l.id) || null;
+                const r = rosterMap.get(l.id) || null;
+                const totalTasks = Number(l.totalTaskLength) || 0;
+                const avgScore = avgMap.get(l.id);
+                return {
+                    lessonId: l.id,
+                    classId: l.classId,
+                    className: l.className,
+                    date: `${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`,
+                    lessonContent: l.lessonContent || '',
+                    totalTasks,
+                    isLocked: Boolean(l.isLocked),
+                    attendance: r ? Boolean(r.attendance) : true,
+                    inRoster: Boolean(r),
+                    gradedFile: r && r.gradedFileUrl ? { url: r.gradedFileUrl, name: r.gradedFileName } : null,
+                    classAvgRate: avgScore !== undefined && totalTasks > 0 ? Math.min(avgScore / totalTasks, 1) : null,
+                    performance: p ? {
+                        doneTask: p.doneTask == null ? null : Number(p.doneTask),
+                        totalScore: p.totalScore == null ? null : Number(p.totalScore),
+                        incorrectTasks: tasksToText(p.incorrectTasks),
+                        missingTasks: tasksToText(p.missingTasks),
+                        presentation: p.presentation || null,
+                        skills: p.skills || null,
+                        comment: p.comment || null
+                    } : null
+                };
+            })
+        });
+    } catch (error) {
+        console.error('getStudentHomework error:', error);
+        return sendControllerError(res, error, 'Lỗi khi tải kết quả BTVN của học sinh');
+    }
+};
+
+// ---------------------------------------------------------------------------
+// Quản lý sửa kết quả BTVN của 1 học sinh trong 1 buổi
+// PUT /manager/classes/:classId/lessons/:lessonId/students/:studentId/performance
+// (route đã qua ensureManagedClass: lớp thuộc khối của quản lý và buổi thuộc lớp)
+// Body: { doneTask, totalScore, incorrectTasks, missingTasks, presentation, skills, comment }
+// Buổi đã chốt thì phải mở khóa trước (giống trợ giảng), vì mail kết quả gửi theo dữ liệu đã chốt.
+// ---------------------------------------------------------------------------
+const EVALUATION_VALUES = ['Tốt', 'Khá', 'Trung bình', 'Yếu'];
+
+const updateStudentPerformance = async (req, res) => {
+    const lessonId = parseInt(req.params.lessonId, 10);
+    const studentId = parseInt(req.params.studentId, 10);
+    if (!Number.isInteger(lessonId) || !Number.isInteger(studentId)) {
+        return res.status(400).json({ message: 'lessonId và studentId không hợp lệ' });
+    }
+
+    const body = req.body || {};
+    const doneTask = Number(body.doneTask);
+    const totalScore = Number(body.totalScore);
+    const optText = (v, max) => {
+        if (v === undefined || v === null) return null;
+        if (typeof v !== 'string') throw Object.assign(new Error('Dữ liệu văn bản không hợp lệ.'), { statusCode: 400 });
+        const s = v.trim();
+        if (s.length > max) throw Object.assign(new Error(`Nội dung quá dài (tối đa ${max} ký tự).`), { statusCode: 400 });
+        return s || null;
+    };
+
+    try {
+        const lesson = await db.Lesson.findByPk(lessonId, { attributes: ['id', 'isLocked', 'totalTaskLength'] });
+        if (!lesson) return res.status(404).json({ message: 'Không tìm thấy buổi học' });
+        if (lesson.isLocked) {
+            return res.status(409).json({ message: 'Buổi học đã chốt kết quả. Hãy mở khóa trước khi sửa điểm.' });
+        }
+        const lessonStudent = await db.LessonStudent.findOne({ where: { lessonId, studentId } });
+        if (!lessonStudent) {
+            return res.status(404).json({ message: 'Học sinh không có trong danh sách buổi học.' });
+        }
+
+        const totalTasks = Number(lesson.totalTaskLength) || 0;
+        const maxTasks = totalTasks > 0 ? totalTasks : 500;
+        if (!Number.isInteger(doneTask) || doneTask < 0 || doneTask > maxTasks) {
+            return res.status(400).json({ message: `Số BTVN đã làm phải là số nguyên từ 0 đến ${maxTasks}.` });
+        }
+        if (!Number.isFinite(totalScore) || totalScore < 0 || totalScore > doneTask) {
+            return res.status(400).json({ message: 'Số BTVN làm đúng phải từ 0 đến số bài đã làm.' });
+        }
+        // Điểm thành phần là bội của 0,25 (0 / 0,25 / 0,5 / 0,75 / 1)
+        if (Math.abs(totalScore * 4 - Math.round(totalScore * 4)) > 1e-9) {
+            return res.status(400).json({ message: 'Số BTVN làm đúng phải là bội của 0,25.' });
+        }
+
+        const presentation = optText(body.presentation, 255);
+        const skills = optText(body.skills, 255);
+        if (presentation && !EVALUATION_VALUES.includes(presentation)) {
+            return res.status(400).json({ message: 'Trình bày phải là Tốt / Khá / Trung bình / Yếu.' });
+        }
+        if (skills && !EVALUATION_VALUES.includes(skills)) {
+            return res.status(400).json({ message: 'Kỹ năng phải là Tốt / Khá / Trung bình / Yếu.' });
+        }
+        const values = {
+            doneTask,
+            totalScore,
+            // Cùng định dạng trợ giảng đang lưu: chuỗi "1; 3; 5"
+            incorrectTasks: optText(body.incorrectTasks, 2000) ?? '',
+            missingTasks: optText(body.missingTasks, 2000) ?? '',
+            presentation,
+            skills,
+            comment: optText(body.comment, 10000)
+        };
+
+        const t = await db.sequelize.transaction();
+        try {
+            // Xếp hàng với các request lưu cùng (buổi, học sinh) — xem utils/performanceLock
+            await lockLessonStudent(db.sequelize, lessonId, studentId, t);
+            const existing = await db.StudentPerformance.findOne({
+                include: [
+                    { model: db.Student, where: { id: studentId }, attributes: [], through: { attributes: [] } },
+                    { model: db.Lesson, where: { id: lessonId }, attributes: [], through: { attributes: [] } }
+                ],
+                transaction: t
+            });
+            let record;
+            if (existing) {
+                record = await existing.update(values, { transaction: t });
+            } else {
+                record = await db.StudentPerformance.create(values, { transaction: t });
+                await db.StudentPerformanceLesson.create({ studentPerformanceId: record.id, lessonId }, { transaction: t });
+                await db.StudentPerformanceStudent.create({ studentPerformanceId: record.id, studentId }, { transaction: t });
+            }
+            await t.commit();
+            return res.status(200).json({
+                message: 'Đã lưu kết quả của học sinh.',
+                performance: {
+                    doneTask: record.doneTask,
+                    totalScore: record.totalScore,
+                    incorrectTasks: record.incorrectTasks,
+                    missingTasks: record.missingTasks,
+                    presentation: record.presentation,
+                    skills: record.skills,
+                    comment: record.comment
+                }
+            });
+        } catch (error) {
+            await t.rollback();
+            throw error;
+        }
+    } catch (error) {
+        console.error('updateStudentPerformance error:', error);
+        return sendControllerError(res, error, 'Lỗi khi lưu kết quả của học sinh');
+    }
+};
+
 module.exports = {
+    updateStudentPerformance,
+    ensureManagedClass,
+    ensureManagedLesson,
+    getHomeworkOverview,
+    getStudentHomework,
     getManagerInfo,
     createManager,
     updateManager,

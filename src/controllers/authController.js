@@ -104,24 +104,29 @@ exports.login = async (req, res) => {
 // 1. Hồ sơ học sinh đã được admin nhập sẵn (tìm theo fullName + DOB) → tạo User rồi gán userId
 // 2. Học sinh hoàn toàn mới → tạo cả User lẫn Student
 exports.registerStudent = async (req, res) => {
+    const { email, password, fullName, DOB, school, parentPhoneNumber, parentEmail } = req.body || {};
+
+    if (!email || !password || !fullName || !DOB) {
+        return res.status(400).json({ message: 'Vui lòng nhập đầy đủ các trường bắt buộc.' });
+    }
+
+    // Mở transaction SAU khi validate: mỗi transaction giữ 1 connection (pool chỉ có 2),
+    // return sớm mà không rollback sẽ làm rò connection và treo các request sau.
     const t = await sequelize.transaction();
 
     try {
-        const { email, password, fullName, DOB, school, parentPhoneNumber, parentEmail } = req.body;
-
-        if (!email || !password || !fullName || !DOB) {
-            return res.status(400).json({ message: 'Vui lòng nhập đầy đủ các trường bắt buộc.' });
-        }
 
         // Kiểm tra email đã tồn tại chưa
-        const existingUser = await User.findOne({ where: { email } });
+        const existingUser = await User.findOne({ where: { email }, transaction: t });
         if (existingUser) {
+            await t.rollback();
             return res.status(400).json({ message: 'Email này đã được sử dụng.' });
         }
 
         // Lấy role Student
-        const studentRole = await Role.findOne({ where: { roleName: 'STUDENT' } });
+        const studentRole = await Role.findOne({ where: { roleName: 'STUDENT' }, transaction: t });
         if (!studentRole) {
+            await t.rollback();
             return res.status(500).json({ message: 'Lỗi server: Chưa cấu hình Role cho Học sinh.' });
         }
 
@@ -135,7 +140,7 @@ exports.registerStudent = async (req, res) => {
         }, { transaction: t });
 
         // Tìm hồ sơ học sinh đã có sẵn theo fullName + DOB
-        const existingStudent = await Student.findOne({ where: { fullName, DOB } });
+        const existingStudent = await Student.findOne({ where: { fullName, DOB }, transaction: t });
 
         if (existingStudent) {
             // Hồ sơ tồn tại — kiểm tra đã có tài khoản chưa
@@ -164,7 +169,7 @@ exports.registerStudent = async (req, res) => {
         });
 
     } catch (err) {
-        await t.rollback();
+        if (!t.finished) await t.rollback();
         console.error('Lỗi đăng ký:', err);
         return res.status(500).json({ message: 'Đã xảy ra lỗi trong quá trình đăng ký.' });
     }

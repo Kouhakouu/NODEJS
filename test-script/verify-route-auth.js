@@ -21,7 +21,8 @@ const CASES = [
 
     ['get-class-info, no token', 'GET', '/get-class-info', null, [401]],
     ['get-class-info, ASSISTANT', 'GET', '/get-class-info', 'ASSISTANT', [403]],
-    ['get-class-info, MANAGER', 'GET', '/get-class-info', 'MANAGER', [200]],
+    // user giả 999 không có hồ sơ quản lý → getManagerGradeLevels trả 404 (đã qua middleware)
+    ['get-class-info, MANAGER', 'GET', '/get-class-info', 'MANAGER', [200, 404]],
     ['get-class-info, ADMIN', 'GET', '/get-class-info', 'ADMIN', [200]],
 
     ['create-schedule, no token', 'POST', '/create-schedule', null, [401]],
@@ -39,6 +40,12 @@ const CASES = [
     ['assistant class detail, no token', 'GET', '/assistant/classes/1', null, [401]],
     ['assistant class detail, ASSISTANT', 'GET', '/assistant/classes/1', 'ASSISTANT', [404]],
     ['assistant attendance, no token', 'PUT', '/assistant/lessons/1/students/1/attendance', null, [401]],
+    // Trợ giảng không tồn tại/chưa kích hoạt/không được phân công → bị chặn ở middleware (404/403)
+    ['assistant attendance, ASSISTANT', 'PUT', '/assistant/lessons/1/students/1/attendance', 'ASSISTANT', [403, 404]],
+    ['assistant save performance, ASSISTANT', 'POST', '/assistant/classes/1/lessons/1/students-performance', 'ASSISTANT', [403, 404]],
+    ['assistant ai-comment-all, ASSISTANT', 'POST', '/assistant/classes/1/lessons/1/ai-comment-all', 'ASSISTANT', [403, 404]],
+    ['assistant ai-comment stateless, ASSISTANT', 'POST', '/assistant/ai-comment', 'ASSISTANT', [403, 404]],
+    ['teacher class detail, TEACHER (không dạy lớp)', 'GET', '/teacher/classes/1', 'TEACHER', [404]],
 
     ['homeworklist, no token', 'GET', '/lessons/1/homeworklist', null, [401]],
     ['homeworklist, ASSISTANT', 'GET', '/lessons/1/homeworklist', 'ASSISTANT', [404]],

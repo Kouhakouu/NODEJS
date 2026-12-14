@@ -385,6 +385,9 @@ let createClassAssistant = async (data) => {
     }
 };
 
+// Ô email phụ huynh để trống ('') vẫn chạy validator isEmail → lỗi. Chuẩn hoá về null.
+const emptyToNull = (v) => (typeof v === 'string' && v.trim() === '' ? null : v);
+
 let deleteAssistant = async (assistantId) => {
     const transaction = await db.sequelize.transaction();
     try {
@@ -397,6 +400,9 @@ let deleteAssistant = async (assistantId) => {
             transaction,
         });
         await assistant.destroy({ transaction });
+        // Xoá luôn tài khoản đăng nhập (Assistants.userId = Users.userId); nếu chỉ xoá hồ sơ thì
+        // tài khoản vẫn đăng nhập được và email không bao giờ dùng lại được (Users.email unique)
+        await db.User.destroy({ where: { userId: assistantId }, transaction });
         await transaction.commit();
         return 'Assistant deleted successfully!';
     } catch (e) {
@@ -443,18 +449,31 @@ let updateAssistantData = async (assistantId, data) => {
         if (!assistant) {
             throw new Error('Assistant does not exist!');
         }
-        let updatedData = {
+        await assistant.update({
             fullName: data.fullName,
-            email: data.email,
             phoneNumber: data.phoneNumber,
-        };
-        if (data.password) {
-            let hashPassword = await bcrypt.hash(data.password, salt);
-            updatedData.password = hashPassword;
+        }, { transaction });
+
+        // email/password nằm ở bảng Users, không phải Assistants (trước đây bị bỏ qua âm thầm)
+        const userUpdates = {};
+        if (typeof data.email === 'string' && data.email.trim() !== '') {
+            userUpdates.email = data.email.trim();
         }
-        await assistant.update(updatedData, { transaction });
+        if (data.password) {
+            userUpdates.password = await bcrypt.hash(data.password, salt);
+        }
+        if (Object.keys(userUpdates).length > 0) {
+            await db.User.update(userUpdates, { where: { userId: assistantId }, transaction });
+        }
         await transaction.commit();
-        return assistant;
+        // Không trả nguyên instance: có verifyCode (mã kích hoạt)
+        return {
+            userId: assistant.userId,
+            fullName: assistant.fullName,
+            phoneNumber: assistant.phoneNumber,
+            status: assistant.status,
+            ...(userUpdates.email && { email: userUpdates.email }),
+        };
     } catch (e) {
         await transaction.rollback();
         throw e;
@@ -468,7 +487,7 @@ let createNewStudent = async (data) => {
             DOB: data.DOB,
             school: data.school,
             parentPhoneNumber: data.parentPhoneNumber,
-            parentEmail: data.parentEmail,
+            parentEmail: emptyToNull(data.parentEmail),
         });
         return newStudent;
     } catch (e) {
@@ -489,7 +508,7 @@ let updateStudent = async (data) => {
             DOB,
             school,
             parentPhoneNumber,
-            parentEmail
+            parentEmail: emptyToNull(parentEmail)
         }, { transaction });
         await db.Student_Classes.destroy({
             where: { studentId: id },
@@ -591,7 +610,12 @@ let deleteStudent = async (studentId) => {
             where: { studentId },
             transaction,
         });
+        const linkedUserId = student.userId;
         await student.destroy({ transaction });
+        // Học sinh đã đăng ký tài khoản → xoá luôn User để không còn đăng nhập được
+        if (linkedUserId) {
+            await db.User.destroy({ where: { userId: linkedUserId }, transaction });
+        }
         await transaction.commit();
         return 'Student deleted successfully!';
     } catch (e) {

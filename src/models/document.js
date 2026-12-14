@@ -20,12 +20,12 @@ module.exports = (sequelize, DataTypes) => {
             },
             // Đường link file trên Cloudinary (đúng ý mentor: DB chỉ lưu link)
             fileUrl: {
-                type: DataTypes.STRING,
+                type: DataTypes.TEXT, // migration 20250101000032
                 allowNull: false
             },
             // public_id của Cloudinary - cần để xóa file trên cloud khi xóa tài liệu
             publicId: {
-                type: DataTypes.STRING,
+                type: DataTypes.TEXT, // migration 20250101000032
                 allowNull: true
             },
             fileName: {

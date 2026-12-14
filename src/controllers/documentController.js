@@ -350,7 +350,9 @@ const deleteDocument = async (req, res) => {
         if (doc.publicId) {
             try {
                 await cloudinary.uploader.destroy(doc.publicId, {
-                    resource_type: doc.resourceType || 'image',
+                    // Model Document không có cột resourceType (giá trị lúc create bị bỏ qua) →
+                    // suy lại từ fileType; mặc định 'image' sẽ không xoá được file Word/Excel/zip (raw) và video
+                    resource_type: doc.resourceType || getCloudinaryResourceType(doc.fileType || ''),
                 });
             } catch (e) {
                 console.warn('Không xóa được file trên Cloudinary:', e.message);

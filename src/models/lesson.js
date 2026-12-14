@@ -29,7 +29,7 @@ module.exports = (sequelize, DataTypes) => {
             autoIncrement: true
         },
         lessonContent: {
-            type: DataTypes.STRING,
+            type: DataTypes.TEXT, // migration 20250101000032 (trước là VARCHAR(255))
             allowNull: false
         },
         lessonDate: {
@@ -42,7 +42,7 @@ module.exports = (sequelize, DataTypes) => {
             defaultValue: 0 // Thêm mặc định là 0
         },
         homeworkList: {
-            type: DataTypes.STRING,
+            type: DataTypes.TEXT, // migration 20250101000032 (trước là VARCHAR(255))
             allowNull: true
         },
         // "BTVN tuần sau": văn bản tự do, không dùng để chấm điểm

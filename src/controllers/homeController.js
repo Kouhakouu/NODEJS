@@ -5,7 +5,7 @@ import CRUDservice from '../services/CRUDservice'
 
 let getHomePage = async (req, res) => {
     try {
-        return res.render('homepage.ejs')
+        return res.render('homePage.ejs')
     } catch (e) {
         console.log(e)
         res.status(500).send('Internal Server Error');
