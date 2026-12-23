@@ -1,5 +1,5 @@
-// Tạo bảng ZaloOaTokens (token Zalo OA để gửi tin ZNS). Trùng nội dung với migration
-// 20250101000033 — dùng IF NOT EXISTS nên chạy lại bao nhiêu lần cũng an toàn
+// Tạo 2 bảng cho tính năng gửi Zalo: ZaloOaTokens (token của OA) và ZaloSendLogs (lịch sử gửi,
+// để không gửi trùng). Trùng nội dung với migration 20250101000033 và 20250101000035 — dùng IF NOT EXISTS nên chạy lại bao nhiêu lần cũng an toàn
 // (DB này không quản lý bằng sequelize-cli db:migrate):
 //   node scripts/addZaloOaTokens.js
 //
@@ -8,10 +8,13 @@
 require('dotenv').config({ path: require('path').join(__dirname, '..', '.env') });
 const db = require('../src/models');
 const { CREATE_SQL } = require('../src/migrations/20250101000033-create-zalo-oa-tokens');
+const { CREATE_SQL: CREATE_LOGS_SQL } = require('../src/migrations/20250101000035-create-zalo-send-logs');
 
 async function main() {
     await db.sequelize.query(CREATE_SQL);
     console.log('OK: bảng ZaloOaTokens');
+    await db.sequelize.query(CREATE_LOGS_SQL);
+    console.log('OK: bảng ZaloSendLogs');
 
     const arg = process.argv.find(a => a.startsWith('--refresh-token='));
     if (arg) {

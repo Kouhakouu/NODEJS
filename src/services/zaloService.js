@@ -1,11 +1,11 @@
 // services/zaloService.js
-// Gửi tin ZNS (Zalo Notification Service) từ Zalo OA tới số điện thoại phụ huynh.
+// Gửi tin ZNS từ Zalo OA tới số điện thoại phụ huynh (Zalo nay gọi là "ZBS Template Message", API không đổi).
 // Hướng dẫn đăng ký OA / ZNS / mẫu tin và cấu hình .env: xem ZALO_ZNS.md ở thư mục gốc backend.
 //
 // ZALO_ZNS_MODE:
 //   dry-run (mặc định) : không gọi Zalo, chỉ dựng nội dung tin để xem trước. Dùng khi chưa có tài khoản.
-//   development        : gọi Zalo thật với mode "development" — chỉ gửi được tới quản trị viên/người thử
-//                        của ứng dụng trên Zalo for Developers, không mất phí.
+//   development        : gọi Zalo thật với mode "development" — Zalo chỉ cho gửi tới SĐT quản trị viên
+//                        của ứng dụng hoặc của OA, nên mọi tin được chuyển tới ZALO_ZNS_TEST_PHONE thay vì phụ huynh.
 //   production         : gửi thật tới phụ huynh, mỗi tin thành công bị trừ phí trong tài khoản ZNS.
 const db = require("../models");
 const { safeStr } = require("../utils/emailHelpers");
@@ -17,11 +17,13 @@ const REQUEST_TIMEOUT_MS = 15000;
 const TOKEN_REFRESH_MARGIN_MS = 5 * 60 * 1000;
 
 class ZaloError extends Error {
-    constructor(message, { code, zaloMessage } = {}) {
+    constructor(message, { code, zaloMessage, uncertain = false } = {}) {
         super(message);
         this.name = "ZaloError";
         this.code = code;
         this.zaloMessage = zaloMessage;
+        // true = mất kết nối sau khi đã gửi yêu cầu, không rõ Zalo đã gửi tin (và trừ phí) hay chưa
+        this.uncertain = uncertain;
     }
 }
 
@@ -155,10 +157,12 @@ async function postZns(accessToken, body) {
             signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
         });
     } catch (err) {
-        throw new ZaloError(`Không kết nối được tới Zalo: ${err.message}`);
+        // Chưa kết nối được thì chắc chắn chưa gửi; các lỗi khác (hết giờ chờ, đứt kết nối) thì không rõ
+        const notSent = ["ENOTFOUND", "EAI_AGAIN", "ECONNREFUSED", "UND_ERR_CONNECT_TIMEOUT"].includes(err.cause?.code);
+        throw new ZaloError(`Không kết nối được tới Zalo: ${err.message}`, { uncertain: !notSent });
     }
     const data = await res.json().catch(() => null);
-    if (!data) throw new ZaloError(`Zalo trả về phản hồi không đọc được (HTTP ${res.status})`);
+    if (!data) throw new ZaloError(`Zalo trả về phản hồi không đọc được (HTTP ${res.status})`, { uncertain: true });
     return data;
 }
 
@@ -170,8 +174,16 @@ async function sendZnsMessage({ phone, templateId, templateData, trackingId }) {
     if (mode === "dry-run") return { dryRun: true, msgId: null };
     if (!templateId) throw new ZaloError("Chưa cấu hình ID mẫu tin ZNS trong .env (xem ZALO_ZNS.md)");
 
+    let recipient = phone;
+    if (mode === "development") {
+        recipient = normalizeVNPhone(process.env.ZALO_ZNS_TEST_PHONE);
+        if (!recipient) {
+            throw new ZaloError("Chế độ development cần ZALO_ZNS_TEST_PHONE là SĐT quản trị viên ứng dụng/OA (xem ZALO_ZNS.md)");
+        }
+    }
+
     const body = {
-        phone,
+        phone: recipient,
         template_id: String(templateId),
         template_data: templateData,
         tracking_id: trackingId,
@@ -191,24 +203,43 @@ async function sendZnsMessage({ phone, templateId, templateData, trackingId }) {
     return { dryRun: false, msgId: data.data?.msg_id || null };
 }
 
+// Các mã lỗi hay gặp khi gửi qua SĐT, theo bảng mã lỗi của Zalo:
+// https://developers.zalo.me/docs/zbs-template-message/bang-ma-loi/
+const ZALO_ERROR_TEXT = {
+    [ZALO_INVALID_TOKEN]: "Token Zalo OA không hợp lệ, cần lấy lại refresh token (xem ZALO_ZNS.md)",
+    "-108": "Số điện thoại phụ huynh không hợp lệ",
+    "-118": "Số điện thoại này chưa đăng ký Zalo hoặc tài khoản Zalo bị khoá",
+    "-139": "Phụ huynh đã từ chối nhận loại tin này trên Zalo",
+    "-140": "Phụ huynh không đủ điều kiện nhận loại tin này theo chính sách của Zalo",
+    "-141": "Phụ huynh đã từ chối nhận tin từ Zalo OA",
+    "-133": "Zalo không cho gửi loại tin này từ 22 giờ đến 7 giờ sáng, hãy gửi lại vào ban ngày",
+    "-115": "Tài khoản ZBS không đủ số dư, cần nạp thêm tiền",
+    "-137": "Không trừ được tiền trong tài khoản ZBS, hãy kiểm tra số dư",
+    "-144": "OA đã hết hạn mức gửi tin trong ngày, hãy gửi tiếp vào ngày mai",
+    "-147": "Mẫu tin đã hết hạn mức gửi trong ngày, hãy gửi tiếp vào ngày mai",
+    "-120": "OA chưa mua gói dịch vụ cho phép gửi tin qua API",
+    "-135": "OA chưa được xác thực hoặc đang dùng gói miễn phí nên chưa gửi được tin",
+    "-136": "Ứng dụng Zalo chưa liên kết với tài khoản ZBS",
+    "-138": "Ứng dụng Zalo chưa được cấp quyền gửi tin qua số điện thoại",
+    "-109": "ID mẫu tin không đúng, hãy kiểm tra ZALO_ZNS_TEMPLATE_*",
+    "-117": "OA hoặc ứng dụng không có quyền dùng mẫu tin này",
+    "-131": "Mẫu tin chưa được Zalo duyệt",
+    "-127": "Tin thử chỉ gửi được tới quản trị viên, hãy kiểm tra ZALO_ZNS_TEST_PHONE",
+};
+
 // Diễn giải lỗi sang tiếng Việt cho quản lý. Mã lạ thì trả nguyên thông báo của Zalo.
 function describeZaloError(err) {
     if (!(err instanceof ZaloError)) return "Lỗi không xác định khi gửi Zalo";
-    switch (err.code) {
-        case ZALO_INVALID_TOKEN: return "Token Zalo OA không hợp lệ, cần lấy lại refresh token (xem ZALO_ZNS.md)";
-        case -108: return "Số điện thoại phụ huynh không hợp lệ";
-        case -118: return "Số điện thoại này chưa đăng ký Zalo hoặc tài khoản Zalo bị khoá";
-        default:
-            return err.code !== undefined
-                ? `Zalo báo lỗi ${err.code}: ${err.zaloMessage || err.message}`
-                : err.message;
-    }
+    if (err.uncertain) return "Mất kết nối với Zalo, không rõ tin đã gửi được chưa. Hãy hỏi phụ huynh trước khi gửi lại";
+    if (err.code === undefined) return err.message;
+    return ZALO_ERROR_TEXT[err.code] || `Zalo báo lỗi ${err.code}: ${err.zaloMessage || err.message}`;
 }
 
 // ===== Nội dung tin kết quả buổi học =====
 // 2 mẫu tin ZNS (đăng ký và được Zalo duyệt riêng, xem ZALO_ZNS.md):
 //   graded       : đã có kết quả chấm -> số bài làm được / làm đúng, cuối tin nhắc xem chi tiết qua email
-//   notSubmitted : chưa có kết quả     -> "Con chưa nộp BTVN"
+//   notSubmitted : chưa có kết quả     -> "Con chưa nộp bài tập về nhà"
+// Zalo không duyệt mẫu có chữ viết tắt nên nội dung tin ghi "bài tập về nhà", không ghi "BTVN".
 // Điều kiện "chưa nộp" giống hệt mail kết quả (managerController.sendLessonResultsEmails)
 // để tin Zalo và mail luôn nói cùng một điều.
 // TODO: trường hợp học sinh học buổi đầu sẽ có mẫu tin riêng (chưa chốt nội dung).
@@ -227,7 +258,7 @@ function buildLessonResultZns({ studentName, className, lessonDate, perf, totalT
         class_name: clip(safeStr(className, "-"), PARAM_MAX.class_name),
         lesson_date: lessonDate,
     };
-    const head = `Kết quả BTVN buổi ${base.lesson_date}, lớp ${base.class_name}, học sinh ${base.student_name}:`;
+    const head = `Kết quả bài tập về nhà buổi ${base.lesson_date}, lớp ${base.class_name}, học sinh ${base.student_name}:`;
 
     const notSubmitted = !perf || (!perf.doneTask && !perf.totalScore);
     if (notSubmitted) {
@@ -235,7 +266,7 @@ function buildLessonResultZns({ studentName, className, lessonDate, perf, totalT
             kind: "notSubmitted",
             templateId: process.env.ZALO_ZNS_TEMPLATE_NOT_SUBMITTED,
             templateData: base,
-            previewText: `${head} Con chưa nộp BTVN.`,
+            previewText: `${head} Con chưa nộp bài tập về nhà.`,
         };
     }
 

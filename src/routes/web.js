@@ -160,6 +160,7 @@ let initWebRoutes = (app) => {
     router.post('/manager/classes/:classId/lessons/:lessonId/send-results-emails', managerOnly, managerController.ensureManagedClass('classId'), managerController.sendLessonResultsEmails);
     // Gửi tin Zalo (ZNS) tóm tắt kết quả buổi học tới SĐT phụ huynh
     router.post('/manager/classes/:classId/lessons/:lessonId/send-results-zalo', managerOnly, managerController.ensureManagedClass('classId'), zaloController.sendLessonResultsZalo);
+    router.get('/manager/classes/:classId/lessons/:lessonId/zalo-status', managerOnly, managerController.ensureManagedClass('classId'), zaloController.getLessonZaloStatus);
     // Quiz nội quy: trợ giảng mới (status=0) làm sau khi đăng nhập — chỉ cần đăng nhập, không khóa role
     router.post('/manager/quiz/submit', authMiddleware, managerController.submitQuizAnswers);
 

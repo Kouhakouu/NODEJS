@@ -1,86 +1,84 @@
-# Gửi kết quả buổi học cho phụ huynh qua Zalo OA (ZNS)
+# Gửi kết quả buổi học cho phụ huynh qua Zalo OA
 
 Trang kết quả buổi học của quản lý có nút **Gửi Zalo** (cạnh **Gửi email**) và cột **Gửi Zalo** để gửi riêng / gửi lại từng học sinh.
-Tin được gửi bằng **ZNS** (Zalo Notification Service) tới **SĐT phụ huynh** đã lưu, phụ huynh không cần quan tâm OA.
+Tin được gửi tới **SĐT phụ huynh** đã lưu, phụ huynh không cần quan tâm OA.
 
-Nội dung tin (học sinh vắng không nhận tin, giống email):
+Dịch vụ này trước đây tên là ZNS, Zalo nay gọi là **ZBS Template Message**. Trên các trang của Zalo hãy tìm theo tên mới.
+Quy định và giá dưới đây đối chiếu với trang của Zalo ngày 23/12/2026, có thể thay đổi.
 
-| Trường hợp | Mẫu tin | Nội dung |
+| Trường hợp | Biến chứa ID mẫu tin | Nội dung |
 |---|---|---|
-| Đã có kết quả chấm | `ZALO_ZNS_TEMPLATE_GRADED` | Số bài làm được, số bài làm đúng, cuối tin: "Về chi tiết kết quả bài làm, vui lòng truy cập email." |
-| Chưa có kết quả (chưa nhập, hoặc 0 bài làm và 0 bài đúng) | `ZALO_ZNS_TEMPLATE_NOT_SUBMITTED` | "Con chưa nộp BTVN" |
+| Đã có kết quả chấm | `ZALO_ZNS_TEMPLATE_GRADED` | Số bài làm được, số bài làm đúng, "Về chi tiết kết quả bài làm, vui lòng truy cập email." |
+| Chưa có kết quả (chưa nhập, hoặc 0 bài làm và 0 bài đúng) | `ZALO_ZNS_TEMPLATE_NOT_SUBMITTED` | "Con chưa nộp bài tập về nhà" |
 | Học sinh học buổi đầu | _chưa làm_ | Chờ chốt nội dung |
 
-Điều kiện "chưa nộp" trùng với email kết quả, để tin Zalo và email luôn nói cùng một điều.
+Học sinh vắng không nhận tin. Điều kiện "chưa nộp" trùng với email kết quả.
 
-Code: `src/services/zaloService.js` (gọi Zalo, token, nội dung tin), `src/controllers/zaloController.js` (API
-`POST /manager/classes/:classId/lessons/:lessonId/send-results-zalo`), giao diện ở
+Code: `src/services/zaloService.js`, `src/services/zaloSendLog.js`, `src/controllers/zaloController.js`, giao diện ở
 `REACTJS/src/components/manager/lessonStudentsPerformance.tsx`.
 
-## Chế độ chạy (`ZALO_ZNS_MODE`)
+## Chi phí
 
-| Giá trị | Ý nghĩa |
-|---|---|
-| `dry-run` (mặc định) | Không gọi Zalo. Bấm Gửi Zalo chỉ dựng nội dung tin; di chuột vào ô "Thử (chưa gửi)" để xem. Dùng khi chưa có tài khoản. |
-| `development` | Gọi Zalo thật ở chế độ phát triển: chỉ gửi được tới SĐT của quản trị viên / người thử của ứng dụng trên Zalo for Developers, không tính phí. Dùng để thử mẫu tin. |
-| `production` | Gửi thật tới phụ huynh, mỗi tin thành công bị trừ phí trong tài khoản ZNS. |
+- **Gói OA**: gửi qua API cần OA doanh nghiệp đã xác thực, dùng gói **Tăng trưởng** (2.500.000đ/năm) hoặc **Toàn diện**
+  (6.000.000đ/năm), đã gồm VAT. Gói Tiêu chuẩn không gửi được qua API. <https://zalo.solutions/oa/pricing>
+- **Mỗi tin gửi thành công**: 300đ, chưa gồm VAT. Nút "Đến trang thông tin OA" đầu tiên không tính thêm tiền.
+  <https://zalo.solutions/business-message/pricing>
 
-## Các bước đăng ký (làm 1 lần)
+## Đăng ký với Zalo (làm 1 lần)
 
-Giá cước, thời gian duyệt và giao diện trang có thể thay đổi; luôn đối chiếu với tài liệu chính thức:
-<https://developers.zalo.me/docs/zalo-notification-service>.
+1. **Tạo và xác thực OA doanh nghiệp** tại <https://oa.zalo.me>, rồi mua gói Tăng trưởng trở lên.
+2. **Tạo ứng dụng** tại <https://developers.zalo.me>, kích hoạt ứng dụng, ghi lại **App ID** và **Secret key**.
+   Người thao tác phải vừa là quản trị viên của OA vừa là quản trị viên của ứng dụng.
+3. **Tạo tài khoản ZBS** tại <https://account.zalo.cloud>, liên kết với OA và ứng dụng, nạp tiền.
+4. **Tạo 2 mẫu tin** (loại Mẫu tuỳ chỉnh, mục đích Tag 2 – Chăm sóc khách hàng) và gửi duyệt, thường 2–3 ngày làm việc.
+   Tên tham số phải **đúng y hệt** bên dưới.
 
-1. **Tạo Zalo Official Account** tại <https://oa.zalo.me> và **xác thực OA** (xác thực tổ chức/doanh nghiệp bằng giấy tờ
-   của trung tâm). ZNS chỉ dùng được với OA đã xác thực.
-2. **Tạo ứng dụng** tại <https://developers.zalo.me> → lấy **App ID** và **Secret key** (trang cài đặt ứng dụng).
-   Liên kết OA với ứng dụng (mục Official Account của ứng dụng).
-3. **Đăng ký ZNS và nạp tiền**: tài khoản Zalo Cloud Account (ZCA) tại <https://account.zalo.cloud>, liên kết với OA,
-   nạp số dư để trả phí tin.
-4. **Tạo 2 mẫu tin ZNS** trong trang quản lý ZNS và chờ Zalo duyệt. Tên tham số phải **đúng y hệt** như dưới đây
-   (backend gửi đúng các tên này). Đề xuất nội dung:
-
-   **Mẫu 1 — đã có kết quả** → ID mẫu đặt vào `ZALO_ZNS_TEMPLATE_GRADED`
+   **Mẫu 1, đã có kết quả**
 
    > Kết quả bài tập về nhà
    >
-   > Trung tâm xin gửi kết quả bài tập về nhà của học sinh `<student_name>`, lớp `<class_name>`, buổi học ngày `<lesson_date>`:
-   > - Số bài làm được: `<done_task>` ý
-   > - Số bài làm đúng: `<correct_task>` ý
+   > Trung tâm gửi quý phụ huynh kết quả bài tập về nhà của học sinh `<student_name>`, lớp `<class_name>`, buổi học ngày `<lesson_date>`.
+   >
+   > Số bài làm được: `<done_task>` ý
+   >
+   > Số bài làm đúng: `<correct_task>` ý
    >
    > Về chi tiết kết quả bài làm, vui lòng truy cập email.
 
-   **Mẫu 2 — chưa nộp** → ID mẫu đặt vào `ZALO_ZNS_TEMPLATE_NOT_SUBMITTED`
+   **Mẫu 2, chưa nộp**
 
-   > Kết quả bài tập về nhà
+   > Thông báo bài tập về nhà
    >
-   > Trung tâm xin thông báo: học sinh `<student_name>`, lớp `<class_name>`, buổi học ngày `<lesson_date>`: Con chưa nộp BTVN.
+   > Trung tâm thông báo tới quý phụ huynh của học sinh `<student_name>`, lớp `<class_name>`, buổi học ngày `<lesson_date>`: Con chưa nộp bài tập về nhà.
 
-   | Tham số | Giá trị backend gửi | Ví dụ |
+   | Tham số | Cài đặt kỹ thuật cần chọn | Ví dụ |
    |---|---|---|
-   | `student_name` | Họ tên học sinh, cắt còn tối đa 30 ký tự | Nguyễn Văn An |
-   | `class_name` | Tên lớp, tối đa 30 ký tự | 7S1 |
-   | `lesson_date` | Ngày buổi học, dạng dd/mm/yyyy | 15/12/2026 |
-   | `done_task` | Số ý làm được / tổng số ý BTVN | 8/10 |
-   | `correct_task` | Số ý làm đúng / số ý làm được | 7/8 |
+   | `student_name` | Tên khách hàng (30) | Nguyễn Văn An |
+   | `class_name` | Nhãn tuỳ chỉnh (30) | TX_9S3 |
+   | `lesson_date` | Thời gian (20) | 15/12/2026 |
+   | `done_task` | Nhãn tuỳ chỉnh (30) | 8/10 |
+   | `correct_task` | Nhãn tuỳ chỉnh (30) | 7.25/8 |
 
-   Khi đăng ký, chọn kiểu tham số phù hợp cho từng tham số. Nếu Zalo đặt giới hạn độ dài khác 30 ký tự cho tên
-   học sinh / tên lớp thì sửa `PARAM_MAX` trong `src/services/zaloService.js`. Muốn đổi câu chữ trong tin thì
-   sửa trên mẫu ZNS (và cập nhật `previewText` trong `buildLessonResultZns` cho khớp phần xem trước).
-5. **Lấy refresh token của OA**: vào API Explorer <https://developers.zalo.me/tools/explorer>, chọn loại
-   **OA Access Token**, chọn ứng dụng và OA, bấm lấy token → copy **refresh token**.
+   Lưu ý khi duyệt: không viết tắt (không ghi "BTVN"), không chèn link / số điện thoại / biểu tượng trong nội dung.
+   Thêm 1 nút **Đến trang thông tin OA**: Zalo có thể yêu cầu mẫu có ít nhất 1 nút, và nút này miễn phí.
+   Ở ghi chú kiểm duyệt nên ghi rõ người nhận là phụ huynh có con đang học tại trung tâm.
+5. **Lấy refresh token** tại <https://developers.zalo.me/tools/explorer>: chọn ứng dụng → **OA Access Token** →
+   **Lấy Access Token** → chọn OA → đồng ý cấp quyền (có quyền gửi tin qua số điện thoại) → copy **refresh token**.
 
 ## Cấu hình backend
 
-1. Tạo bảng lưu token (chạy 1 lần, an toàn nếu chạy lại):
+1. Tạo 2 bảng `ZaloOaTokens` (token) và `ZaloSendLogs` (lịch sử gửi) (chạy 1 lần, chạy lại vẫn an toàn). Phải chạy với `DATABASE_URL` của DB đang dùng thật:
 
    ```
    node scripts/addZaloOaTokens.js
    ```
 
-2. Điền `.env` (xem `.env.example`):
+2. Điền các biến vào `.env` ở máy, và vào Vercel (Project → Settings → Environment Variables) cho bản chạy thật.
+   Sửa biến trên Vercel xong phải **Redeploy** mới có hiệu lực.
 
    ```
    ZALO_ZNS_MODE=development
+   ZALO_ZNS_TEST_PHONE=...            # SĐT quản trị viên của ứng dụng hoặc OA
    ZALO_APP_ID=...
    ZALO_APP_SECRET=...
    ZALO_OA_REFRESH_TOKEN=...
@@ -88,22 +86,30 @@ Giá cước, thời gian duyệt và giao diện trang có thể thay đổi; l
    ZALO_ZNS_TEMPLATE_NOT_SUBMITTED=...
    ```
 
-   Trên Vercel thì đặt các biến này trong Project Settings → Environment Variables.
-3. Thử ở `development` với SĐT quản trị viên ứng dụng, thấy tin đến đúng thì đổi sang `production`.
+3. Thử ở `development`: bấm **Gửi riêng** cho 1 học sinh có điểm và 1 học sinh chưa nộp. Tin tới `ZALO_ZNS_TEST_PHONE`,
+   không tới phụ huynh.
+4. Đúng rồi thì đổi `ZALO_ZNS_MODE=production`. Từ lúc này bấm gửi là gửi thật và mất tiền.
 
-## Về token
+| `ZALO_ZNS_MODE` | Ý nghĩa |
+|---|---|
+| `dry-run` (mặc định) | Không gọi Zalo, chỉ dựng nội dung tin để xem trước |
+| `development` | Gọi Zalo thật, mọi tin tới `ZALO_ZNS_TEST_PHONE` |
+| `production` | Gửi thật tới phụ huynh, có tính phí |
 
-- Access token của OA sống khoảng 25 giờ, refresh token khoảng 3 tháng và **chỉ dùng được 1 lần**: mỗi lần làm mới,
-  Zalo trả cặp token mới. Backend tự làm mới và lưu cặp mới vào bảng `ZaloOaTokens`; `ZALO_OA_REFRESH_TOKEN` trong
-  `.env` chỉ được dùng lần đầu khi bảng còn trống.
-- Nếu không gửi tin nào quá 3 tháng, refresh token hết hạn và màn hình sẽ báo lỗi token. Khi đó lấy refresh token mới
-  ở API Explorer (bước 5) rồi chạy:
+## Khi vận hành
+
+- **Giờ gửi**: Zalo chặn gửi từ 22 giờ đến 7 giờ sáng (lỗi -133).
+- **Gửi trùng**: tin gửi thật được ghi vào bảng `ZaloSendLogs`. Bấm **Gửi Zalo** lần nữa chỉ gửi cho em chưa nhận.
+  Muốn gửi lại cho em đã nhận (vd vừa sửa điểm) thì bấm **Gửi lại** ở dòng của em đó và xác nhận; tin này vẫn tính phí.
+  Nhãn **Không rõ** nghĩa là mất kết nối giữa chừng: hỏi phụ huynh trước khi gửi lại.
+- **Hạn mức**: OA có hạn mức số tin mỗi ngày, Zalo tự điều chỉnh theo chất lượng gửi (lỗi -144).
+- **Token**: access token sống 25 giờ, refresh token 3 tháng và chỉ dùng 1 lần. Backend tự làm mới và lưu vào bảng
+  `ZaloOaTokens`; `ZALO_OA_REFRESH_TOKEN` chỉ dùng khi bảng còn trống. Đừng lấy token mới ở API Explorer khi không cần,
+  vì có thể làm hỏng cặp token đang dùng. Nếu báo lỗi token (vd hơn 3 tháng không gửi), lấy refresh token mới rồi chạy:
 
   ```
   node scripts/addZaloOaTokens.js --refresh-token=<refresh_token_moi>
   ```
 
-## Số điện thoại phụ huynh
-
-Backend tự đổi sang dạng `84xxxxxxxxx`. Ô SĐT ghi nhiều số (vd `0912 345 678 / 0987 654 321`) thì lấy số hợp lệ đầu
-tiên. Học sinh thiếu hoặc sai SĐT được liệt kê riêng sau khi gửi để bổ sung.
+- **SĐT**: backend tự đổi sang dạng `84xxxxxxxxx`; ô ghi nhiều số thì lấy số hợp lệ đầu tiên.
+- Bảng mã lỗi: <https://developers.zalo.me/docs/zbs-template-message/bang-ma-loi/>
