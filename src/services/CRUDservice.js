@@ -1,5 +1,6 @@
 import bcrypt from 'bcrypt';
 import db from '../models/index';
+import membership from './classMembershipService';
 
 const salt = bcrypt.genSaltSync(10);
 
@@ -331,6 +332,7 @@ let deleteClass = async (classId) => {
             transaction,
         });
 
+        await membership.closeClassHistory({ classId, transaction });
         await existingClass.destroy({ transaction });
         await transaction.commit();
         return 'Class deleted successfully!';
@@ -495,7 +497,7 @@ let createNewStudent = async (data) => {
     }
 };
 
-let updateStudent = async (data) => {
+let updateStudent = async (data, userId = null) => {
     const transaction = await db.sequelize.transaction();
     try {
         const { id, fullName, DOB, school, parentPhoneNumber, parentEmail, classIds } = data;
@@ -510,16 +512,9 @@ let updateStudent = async (data) => {
             parentPhoneNumber,
             parentEmail: emptyToNull(parentEmail)
         }, { transaction });
-        await db.Student_Classes.destroy({
-            where: { studentId: id },
-            transaction
-        });
-        if (classIds && classIds.length > 0) {
-            let newLinks = classIds.map(classId => ({
-                studentId: id,
-                classId: classId
-            }));
-            await db.Student_Classes.bulkCreate(newLinks, { transaction });
+        // Chỉ đổi lớp khi có gửi classIds, và chỉ thêm/xoá phần chênh lệch
+        if (Array.isArray(classIds)) {
+            await membership.setStudentClasses({ studentId: student.id, classIds, userId, transaction });
         }
         await transaction.commit();
         return student;
@@ -529,7 +524,7 @@ let updateStudent = async (data) => {
     }
 };
 
-let assignClassToStudent = async (studentId, classId) => {
+let assignClassToStudent = async (studentId, classId, userId = null) => {
     const transaction = await db.sequelize.transaction();
     try {
         let student = await db.Student.findByPk(studentId, { transaction });
@@ -540,20 +535,10 @@ let assignClassToStudent = async (studentId, classId) => {
         if (!cls) {
             throw new Error('Class does not exist!');
         }
-        let existingRelation = await db.Student_Classes.findOne({
-            where: {
-                studentId: studentId,
-                classId: classId,
-            },
-            transaction,
-        });
-        if (existingRelation) {
+        const added = await membership.addStudentsToClass({ classId, studentIds: [studentId], userId, transaction });
+        if (added.length === 0) {
             throw new Error('Student is already assigned to this class!');
         }
-        await db.Student_Classes.create({
-            studentId,
-            classId,
-        }, { transaction });
         await transaction.commit();
         return 'Class assigned to student successfully!';
     } catch (e) {
@@ -562,26 +547,22 @@ let assignClassToStudent = async (studentId, classId) => {
     }
 };
 
-let createClassStudent = async (data) => {
+let createClassStudent = async (data, userId = null) => {
     try {
         const { classId, studentId } = data;
-        return await assignClassToStudent(studentId, classId);
+        return await assignClassToStudent(studentId, classId, userId);
     } catch (e) {
         throw e;
     }
 };
 
-let removeClassFromStudent = async ({ classId, studentId }) => {
+let removeClassFromStudent = async ({ classId, studentId, userId = null }) => {
     const transaction = await db.sequelize.transaction();
     try {
-        let association = await db.Student_Classes.findOne({
-            where: { classId, studentId },
-            transaction,
-        });
-        if (!association) {
+        const removed = await membership.removeStudentsFromClass({ classId, studentIds: [studentId], userId, transaction });
+        if (removed.length === 0) {
             throw new Error('Association does not exist.');
         }
-        await association.destroy({ transaction });
         await transaction.commit();
         return 'Class removed from student successfully!';
     } catch (e) {
@@ -590,10 +571,10 @@ let removeClassFromStudent = async ({ classId, studentId }) => {
     }
 };
 
-let deleteClassStudent = async (data) => {
+let deleteClassStudent = async (data, userId = null) => {
     try {
         const { classId, studentId } = data;
-        return await removeClassFromStudent({ classId, studentId });
+        return await removeClassFromStudent({ classId, studentId, userId });
     } catch (e) {
         throw e;
     }

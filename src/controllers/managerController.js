@@ -1,6 +1,13 @@
 const bcrypt = require('bcrypt');
 const db = require('../models');
 const { lockLessonStudent } = require('../utils/performanceLock');
+const {
+    resolveEffectiveDate,
+    addStudentsToClass,
+    removeStudentsFromClass,
+    transferStudent,
+    getLessonRoster
+} = require('../services/classMembershipService');
 const { safeStr, formatDateVN, toVNYmd, jsonToText } = require("../utils/emailHelpers");
 const {
     parseGradeLevels,
@@ -256,6 +263,9 @@ const createLesson = async (req, res) => {
             return res.status(400).json({ message: 'lessonDate và classId là bắt buộc' });
         }
 
+        // Buổi đã qua lấy sĩ số theo lịch sử lớp của ngày đó
+        const { studentIds, notice } = await getLessonRoster({ classId, lessonDate, transaction: t });
+
         const newLesson = await db.Lesson.create({
             lessonContent: '',
             totalTaskLength: '',
@@ -267,19 +277,10 @@ const createLesson = async (req, res) => {
             classId
         }, { transaction: t });
 
-        // Snapshot danh sách học sinh hiện tại của lớp vào Lesson_Students
-        const studentLinks = await db.Student_Classes.findAll({
-            where: { classId },
-            attributes: ['studentId'],
-            transaction: t
-        });
-
-        // Student_Classes chưa có unique index nên có thể trùng (classId, studentId):
-        // khử trùng trước khi snapshot để không vi phạm khóa chính của Lesson_Students
-        const uniqueStudentIds = [...new Set(studentLinks.map(s => s.studentId))];
-        if (uniqueStudentIds.length > 0) {
+        // Snapshot danh sách học sinh vào Lesson_Students
+        if (studentIds.length > 0) {
             await db.LessonStudent.bulkCreate(
-                uniqueStudentIds.map(studentId => ({
+                studentIds.map(studentId => ({
                     lessonId: newLesson.id,
                     studentId,
                     attendance: true
@@ -292,12 +293,13 @@ const createLesson = async (req, res) => {
         return res.status(201).json({
             message: 'Tạo mới buổi học thành công!',
             lesson: newLesson,
-            lessonClass: newLessonClass
+            lessonClass: newLessonClass,
+            rosterNotice: notice
         });
     } catch (error) {
         await t.rollback();
         console.error('createLesson error:', error);
-        return res.status(500).json({ error: error.message || 'Internal server error' });
+        return sendControllerError(res, error, 'Lỗi server khi tạo buổi học');
     }
 };
 
@@ -540,6 +542,13 @@ const validateExcelStudentsPayload = (students) => {
     return parsed;
 };
 
+const findStudentsByIds = (studentIds, transaction) => db.Student.findAll({
+    attributes: ['id', 'fullName', 'DOB', 'school', 'parentEmail', 'parentPhoneNumber'],
+    where: { id: studentIds },
+    order: [['fullName', 'ASC']],
+    transaction
+});
+
 const findClassStudents = (classId, transaction) => db.Student.findAll({
     attributes: ['id', 'fullName', 'DOB', 'school', 'parentEmail', 'parentPhoneNumber'],
     include: [{
@@ -582,6 +591,21 @@ const matchRowsInClass = (rows, classStudents) => {
     return { matched, unmatchedRows };
 };
 
+// Các dòng không "Đang học" ("Bảo lưu"/"Chờ thanh toán"...) ứng với học sinh nào của lớp: studentId -> dòng.
+// Chỉ dùng để ghi rõ lý do vắng / bị xoá khỏi lớp.
+const matchInactiveRows = (inactive, classStudents) => {
+    const { matched } = matchRowsInClass(
+        inactive.map(r => ({ ...r, key: studentMatchKey(r.fullName, r.DOB), nameKey: normalizeStudentName(r.fullName) })),
+        classStudents
+    );
+    const byStudentId = new Map();
+    inactive.forEach(r => {
+        const student = matched.get(studentMatchKey(r.fullName, r.DOB));
+        if (student && !byStudentId.has(student.id)) byStudentId.set(student.id, r);
+    });
+    return byStudentId;
+};
+
 const toStudentSummary = (student) => ({
     id: student.id,
     fullName: student.fullName,
@@ -590,19 +614,30 @@ const toStudentSummary = (student) => ({
 
 // Chế độ "Tạo buổi học": chỉ đọc danh sách lớp, không tạo/sửa hồ sơ học sinh và không đổi sĩ số.
 // Mọi học sinh trong lớp đều có mặt trong buổi học; ai "Đang học" trong file thì có mặt, còn lại vắng.
-const buildLessonImportPlan = async (classId, rows, transaction) => {
-    const classStudents = await findClassStudents(classId, transaction);
+// Buổi đã qua thì "lớp" là danh sách theo lịch sử lớp của ngày đó.
+const buildLessonImportPlan = async (classId, rows, inactive, lessonDate, transaction) => {
+    const { studentIds, notice } = await getLessonRoster({
+        classId, lessonDate: lessonDate || new Date(), transaction
+    });
+    const classStudents = await findStudentsByIds(studentIds, transaction);
     const { matched, unmatchedRows } = matchRowsInClass(rows, classStudents);
 
     const presentIds = new Set([...matched.values()].map(student => student.id));
-    const roster = classStudents.map(student => ({
-        ...toStudentSummary(student),
-        attendance: presentIds.has(student.id)
-    }));
+    const inactiveByStudentId = matchInactiveRows(inactive, classStudents);
+    const roster = classStudents.map(student => {
+        const attendance = presentIds.has(student.id);
+        return {
+            ...toStudentSummary(student),
+            attendance,
+            // Trạng thái học trong file của em vắng; null nếu file không có em này
+            absentStatus: attendance ? null : inactiveByStudentId.get(student.id)?.studyStatus || null
+        };
+    });
 
     return {
         classStudents,
         roster,
+        rosterNotice: notice,
         presentIds,
         matchedRows: rows
             .filter(row => matched.has(row.key))
@@ -641,7 +676,7 @@ const createLessonFromExcel = async (req, res) => {
 
         if (!dryRun) t = await db.sequelize.transaction();
         const { classroom } = await getManagedClass(req.user.userId, classId, { transaction: t });
-        const plan = await buildLessonImportPlan(classId, rows, t);
+        const plan = await buildLessonImportPlan(classId, rows, inactive, lessonDate, t);
 
         const summary = {
             totalRows: students.length,
@@ -657,6 +692,7 @@ const createLessonFromExcel = async (req, res) => {
             class: { id: classroom.id, className: classroom.className },
             summary,
             roster: plan.roster,
+            rosterNotice: plan.rosterNotice,
             matchedRows: plan.matchedRows,
             notInClass: plan.notInClass,
             inactive,
@@ -823,15 +859,7 @@ const buildRosterImportPlan = async (classId, rows, inactive, transaction) => {
 
     // Danh sách lớp lấy theo file: học sinh của lớp không khớp dòng "Đang học" nào sẽ bị xoá khỏi lớp.
     // Đối chiếu thêm với các dòng "Bảo lưu"/"Chờ thanh toán"... chỉ để ghi rõ lý do xoá.
-    const { matched: inactiveMatched } = matchRowsInClass(
-        inactive.map(r => ({ ...r, key: studentMatchKey(r.fullName, r.DOB), nameKey: normalizeStudentName(r.fullName) })),
-        classStudents
-    );
-    const inactiveByStudentId = new Map();
-    inactive.forEach(r => {
-        const student = inactiveMatched.get(studentMatchKey(r.fullName, r.DOB));
-        if (student && !inactiveByStudentId.has(student.id)) inactiveByStudentId.set(student.id, r);
-    });
+    const inactiveByStudentId = matchInactiveRows(inactive, classStudents);
 
     const inFileIds = new Set(entries.filter(e => e.action === 'inClass').map(e => e.student.id));
     const toRemove = classStudents
@@ -864,26 +892,12 @@ const toRosterPreviewEntry = (entry) => ({
     } : null
 });
 
-const findOpenLessonIds = async (classId, transaction) => {
-    const openLessons = await db.Lesson.findAll({
-        attributes: ['id'],
-        where: { isLocked: false },
-        include: [{
-            model: db.Class,
-            where: { id: classId },
-            attributes: [],
-            through: { attributes: [] }
-        }],
-        transaction
-    });
-    return openLessons.map(lesson => lesson.id);
-};
-
 // Cập nhật danh sách lớp theo file Excel: lớp chỉ còn đúng các học sinh "Đang học" trong file.
 // - Thêm học sinh chưa có trong lớp (dùng hồ sơ có sẵn hoặc tạo mới)
 // - Cập nhật ngày sinh / trường / email theo file
 // - Xoá khỏi lớp học sinh không có trong file hoặc không "Đang học" (hồ sơ vẫn giữ),
 //   trừ các học sinh quản lý chọn giữ lại (keepStudentIds)
+// effectiveDate: ngày vào/rời lớp (mặc định hôm nay), buổi trước ngày này không bị đụng tới
 // dryRun = true: chỉ trả về bản xem trước.
 const importClassStudentsFromExcel = async (req, res) => {
     let t = null;
@@ -893,6 +907,7 @@ const importClassStudentsFromExcel = async (req, res) => {
         if (!classId) {
             return res.status(400).json({ message: 'classId không hợp lệ' });
         }
+        const effectiveDate = resolveEffectiveDate(req.body.effectiveDate);
 
         const { rows, skipped, inactive } = validateExcelStudentsPayload(students);
 
@@ -978,49 +993,13 @@ const importClassStudentsFromExcel = async (req, res) => {
             }
         }
 
-        const openLessonIds = newStudentIds.length > 0 || removeIds.length > 0
-            ? await findOpenLessonIds(classId, t)
-            : [];
-
-        if (newStudentIds.length > 0) {
-            // Bảng Student_Classes không có unique index; plan đã loại học sinh đang trong lớp
-            await db.Student_Classes.bulkCreate(
-                newStudentIds.map(studentId => ({ classId, studentId })),
-                { transaction: t }
-            );
-
-            // Giống "Thêm học sinh vào lớp": học sinh mới cũng có mặt trong các buổi học chưa chốt
-            const lessonStudentRows = [];
-            for (const lessonId of openLessonIds) {
-                for (const studentId of newStudentIds) {
-                    lessonStudentRows.push({ lessonId, studentId, attendance: true });
-                }
-            }
-            if (lessonStudentRows.length > 0) {
-                await db.LessonStudent.bulkCreate(lessonStudentRows, {
-                    ignoreDuplicates: true,
-                    transaction: t
-                });
-            }
-        }
-
-        if (removeIds.length > 0) {
-            // Giống "Xoá học sinh khỏi lớp": bỏ khỏi lớp và khỏi các buổi học chưa chốt,
-            // buổi học đã chốt giữ nguyên để không mất kết quả đã gửi phụ huynh
-            await db.Student_Classes.destroy({
-                where: { classId, studentId: { [db.Sequelize.Op.in]: removeIds } },
-                transaction: t
-            });
-            if (openLessonIds.length > 0) {
-                await db.LessonStudent.destroy({
-                    where: {
-                        studentId: { [db.Sequelize.Op.in]: removeIds },
-                        lessonId: { [db.Sequelize.Op.in]: openLessonIds }
-                    },
-                    transaction: t
-                });
-            }
-        }
+        const membership = { classId, effectiveDate, userId: req.user.userId, transaction: t };
+        await addStudentsToClass({ ...membership, studentIds: newStudentIds });
+        await removeStudentsFromClass({
+            ...membership,
+            studentIds: removeIds,
+            reasons: new Map(plan.toRemove.map(student => [student.id, student.reason]))
+        });
 
         await t.commit();
 
@@ -1149,49 +1128,13 @@ const addManagerClassStudent = async (req, res) => {
             return res.status(404).json({ message: 'One or more students were not found' });
         }
 
-        const existingLinks = await db.Student_Classes.findAll({
-            where: {
-                classId,
-                studentId: { [db.Sequelize.Op.in]: normalizedStudentIds }
-            },
-            attributes: ['studentId'],
+        const newStudentIds = await addStudentsToClass({
+            classId,
+            studentIds: normalizedStudentIds,
+            effectiveDate: req.body.effectiveDate,
+            userId: req.user.userId,
             transaction: t
         });
-        const existingIds = new Set(existingLinks.map(link => link.studentId));
-        const newStudentIds = normalizedStudentIds.filter(id => !existingIds.has(id));
-
-        if (newStudentIds.length > 0) {
-            await db.Student_Classes.bulkCreate(
-                newStudentIds.map(studentId => ({ classId, studentId })),
-                { transaction: t }
-            );
-
-            const openLessons = await db.Lesson.findAll({
-                attributes: ['id'],
-                where: { isLocked: false },
-                include: [{
-                    model: db.Class,
-                    where: { id: classId },
-                    attributes: [],
-                    through: { attributes: [] }
-                }],
-                transaction: t
-            });
-
-            const lessonStudentRows = [];
-            for (const lesson of openLessons) {
-                for (const studentId of newStudentIds) {
-                    lessonStudentRows.push({ lessonId: lesson.id, studentId, attendance: true });
-                }
-            }
-
-            if (lessonStudentRows.length > 0) {
-                await db.LessonStudent.bulkCreate(lessonStudentRows, {
-                    ignoreDuplicates: true,
-                    transaction: t
-                });
-            }
-        }
 
         await t.commit();
         return res.status(200).json({
@@ -1202,7 +1145,7 @@ const addManagerClassStudent = async (req, res) => {
                 gradeLevel: classroom.gradeLevel
             },
             addedStudentIds: newStudentIds,
-            skippedStudentIds: [...existingIds]
+            skippedStudentIds: normalizedStudentIds.filter(id => !newStudentIds.includes(id))
         });
     } catch (error) {
         await t.rollback();
@@ -1224,37 +1167,16 @@ const removeManagerClassStudent = async (req, res) => {
 
         await getManagedClass(req.user.userId, classId, { transaction: t });
 
-        const deleted = await db.Student_Classes.destroy({
-            where: { classId, studentId },
+        const removedIds = await removeStudentsFromClass({
+            classId,
+            studentIds: [studentId],
+            effectiveDate: req.query.effectiveDate,
+            userId: req.user.userId,
             transaction: t
         });
-
-        if (!deleted) {
+        if (removedIds.length === 0) {
             await t.rollback();
             return res.status(404).json({ message: 'Student is not assigned to this class' });
-        }
-
-        const openLessons = await db.Lesson.findAll({
-            attributes: ['id'],
-            where: { isLocked: false },
-            include: [{
-                model: db.Class,
-                where: { id: classId },
-                attributes: [],
-                through: { attributes: [] }
-            }],
-            transaction: t
-        });
-
-        const openLessonIds = openLessons.map(lesson => lesson.id);
-        if (openLessonIds.length > 0) {
-            await db.LessonStudent.destroy({
-                where: {
-                    studentId,
-                    lessonId: { [db.Sequelize.Op.in]: openLessonIds }
-                },
-                transaction: t
-            });
         }
 
         await t.commit();
@@ -1263,6 +1185,42 @@ const removeManagerClassStudent = async (req, res) => {
         await t.rollback();
         console.error('removeManagerClassStudent error:', error);
         return sendControllerError(res, error, 'Error removing student from class');
+    }
+};
+
+// Chuyển lớp - POST /manager/classes/:classId/students/:studentId/transfer
+// Body: { toClassId, effectiveDate? }. Cả hai lớp phải thuộc khối của quản lý.
+const transferManagerClassStudent = async (req, res) => {
+    let t = null;
+    try {
+        const classId = parseInt(req.params.classId, 10);
+        const studentId = parseInt(req.params.studentId, 10);
+        const toClassId = parseInt(req.body?.toClassId, 10);
+        if (!classId || !studentId || !toClassId) {
+            return res.status(400).json({ message: 'Thiếu học sinh, lớp cũ hoặc lớp mới.' });
+        }
+        if (classId === toClassId) {
+            return res.status(400).json({ message: 'Lớp mới phải khác lớp hiện tại.' });
+        }
+
+        t = await db.sequelize.transaction();
+        const { classroom: fromClass } = await getManagedClass(req.user.userId, classId, { transaction: t });
+        const { classroom: toClass } = await getManagedClass(req.user.userId, toClassId, { transaction: t });
+        const effectiveDate = await transferStudent({
+            studentId, fromClass, toClass,
+            effectiveDate: req.body.effectiveDate,
+            userId: req.user.userId,
+            transaction: t
+        });
+        await t.commit();
+        return res.status(200).json({
+            message: `Đã chuyển học sinh từ ${fromClass.className} sang ${toClass.className}.`,
+            effectiveDate
+        });
+    } catch (error) {
+        if (t && !t.finished) await t.rollback();
+        console.error('transferManagerClassStudent error:', error);
+        return sendControllerError(res, error, 'Không thể chuyển lớp cho học sinh');
     }
 };
 
@@ -2412,6 +2370,7 @@ module.exports = {
     getManagerAvailableStudents,
     addManagerClassStudent,
     removeManagerClassStudent,
+    transferManagerClassStudent,
     updateStudentAttendance,
     getLessonDetail,
     toggleLessonLock,

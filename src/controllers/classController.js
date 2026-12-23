@@ -1,6 +1,7 @@
 // controllers/classController.js
 import db from '../models';
 import { getManagerGradeLevels, gradeLevelWhere } from '../utils/managerGrades';
+import { closeClassHistory } from '../services/classMembershipService';
 
 const formatTime = time => {
     if (!time) return null;
@@ -150,7 +151,10 @@ export const updateClass = async (req, res) => {
 export const deleteClass = async (req, res) => {
     try {
         const classId = parseInt(req.params.id, 10);
-        const del = await db.Class.destroy({ where: { id: classId } });
+        const del = await db.sequelize.transaction(async (transaction) => {
+            await closeClassHistory({ classId, userId: req.user.userId, transaction });
+            return db.Class.destroy({ where: { id: classId }, transaction });
+        });
         if (!del) return res.status(404).json({ message: 'Class not found.' });
         return res.json({ message: 'Class deleted.' });
     } catch (e) {

@@ -146,6 +146,7 @@ let initWebRoutes = (app) => {
     router.post('/manager/classes/:classId/students', managerOnly, managerController.addManagerClassStudent);
     router.post('/manager/classes/:classId/students/import-excel', managerOnly, managerController.importClassStudentsFromExcel);
     router.delete('/manager/classes/:classId/students/:studentId', managerOnly, managerController.removeManagerClassStudent);
+    router.post('/manager/classes/:classId/students/:studentId/transfer', managerOnly, managerController.transferManagerClassStudent);
     router.post('/createLesson', managerOnly, managerController.ensureManagedClass('classId'), managerController.createLesson);
     router.post('/manager/classes/:classId/lessons/import-excel', managerOnly, managerController.createLessonFromExcel);
     router.get('/manager/classes/:id/lessons', managerOnly, managerController.ensureManagedClass('id'), assistantController.getAssistantLessons);

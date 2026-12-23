@@ -42,7 +42,7 @@ let postClassStudentCRUD = async (req, res) => {
     }
 
     try {
-        let result = await CRUDservice.createClassStudent({ classId, studentId });
+        let result = await CRUDservice.createClassStudent({ classId, studentId }, req.user.userId);
         return res.status(200).json({ message: result });
     } catch (e) {
         console.error(e);
@@ -62,7 +62,7 @@ let postDeleteClassStudentCRUD = async (req, res) => {
     }
 
     try {
-        let result = await CRUDservice.deleteClassStudent({ classId, studentId });
+        let result = await CRUDservice.deleteClassStudent({ classId, studentId }, req.user.userId);
         return res.status(200).json({ message: result });
     } catch (e) {
         console.error(e);
@@ -90,7 +90,7 @@ let postStudentDeleteCRUD = async (req, res) => {
 
 let putStudentCRUD = async (req, res) => {
     try {
-        let updatedStudent = await CRUDservice.updateStudent(req.body)
+        let updatedStudent = await CRUDservice.updateStudent(req.body, req.user.userId)
         return res.status(200).json(updatedStudent)
     } catch (e) {
         console.error(e)
